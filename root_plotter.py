@@ -4,13 +4,15 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import csv
+import json
 import os
 import re
 import sys
 import tempfile
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields as dc_fields
 from typing import List, Optional, Tuple
 
 # ROOT batch mode MUST be set before any PyQt5 import
@@ -20,7 +22,7 @@ ROOT.gROOT.SetBatch(True)
 ROOT.gROOT.ProcessLine("gErrorIgnoreLevel = kWarning;")
 
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPen, QPixmap
+from PyQt5.QtGui import QColor, QKeySequence, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -31,6 +33,7 @@ from PyQt5.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -39,6 +42,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QShortcut,
     QSizePolicy,
     QSpinBox,
     QSplitter,
@@ -549,6 +553,25 @@ def _load_root_3col(series: "SeriesData") -> List[Tuple[float, float, float]]:
             result.append((float(getattr(obj, xb)), float(getattr(obj, yb)), z))
     f.Close()
     return result
+
+
+def _save_config_json(config: "PlotConfig", path: str) -> None:
+    with open(path, "w") as fp:
+        json.dump(asdict(config), fp, indent=2)
+
+
+def _load_config_json(path: str) -> Tuple["PlotConfig", List[str]]:
+    warnings: List[str] = []
+    with open(path) as fp:
+        data = json.load(fp)
+    known_s = {fi.name for fi in dc_fields(SeriesData)}
+    series_list = []
+    for s in data.pop("series", []):
+        filtered = {k: v for k, v in s.items() if k in known_s}
+        series_list.append(SeriesData(**filtered))
+    known_c = {fi.name for fi in dc_fields(PlotConfig)}
+    filtered_data = {k: v for k, v in data.items() if k in known_c}
+    return PlotConfig(**filtered_data, series=series_list), warnings
 
 
 def _get_1d_data(series: SeriesData) -> List[Tuple[float, float]]:
@@ -1723,15 +1746,18 @@ class SeriesWidget(QWidget):
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
-        # Header: name + remove
+        # Header: name + duplicate + remove
         header = QHBoxLayout()
         self.name_edit = QLineEdit(f"Series {self._index + 1}")
         self.name_edit.setPlaceholderText("Series name (for legend)")
         self.name_edit.textChanged.connect(self.changed)
+        self.duplicate_btn = QPushButton("Duplicate")
+        self.duplicate_btn.setFixedWidth(72)
         self.remove_btn = QPushButton("Remove")
         self.remove_btn.setFixedWidth(65)
         header.addWidget(QLabel("Name:"))
         header.addWidget(self.name_edit, 1)
+        header.addWidget(self.duplicate_btn)
         header.addWidget(self.remove_btn)
         layout.addLayout(header)
 
@@ -1856,7 +1882,8 @@ class SeriesWidget(QWidget):
         paste_layout.setContentsMargins(0, 0, 0, 0)
         self.text_edit = QPlainTextEdit()
         self.text_edit.setPlaceholderText(self._placeholder_text())
-        self.text_edit.setFixedHeight(80)
+        self.text_edit.setMinimumHeight(60)
+        self.text_edit.setMaximumHeight(160)
         self.text_edit.textChanged.connect(self.changed)
         paste_layout.addWidget(self.text_edit)
         self.input_stack.addWidget(paste_page)
@@ -2390,13 +2417,19 @@ class PlotSettingsPanel(QScrollArea):
 
         self.config_changed.emit()
 
+    def _reindex_series(self) -> None:
+        for i, sw in enumerate(self._series_widgets):
+            sw._index = i
+
     def _add_series(self) -> None:
         idx = len(self._series_widgets)
         sw = SeriesWidget(idx, self._plot_type, self)
         sw.changed.connect(self.config_changed)
         sw.remove_btn.clicked.connect(lambda checked=False, w=sw: self._remove_series(w))
+        sw.duplicate_btn.clicked.connect(lambda checked=False, w=sw: self._duplicate_series(w))
         self._series_widgets.append(sw)
         self._series_layout.addWidget(sw)
+        self._reindex_series()
         self.config_changed.emit()
 
     def _remove_series(self, sw: SeriesWidget) -> None:
@@ -2405,6 +2438,79 @@ class PlotSettingsPanel(QScrollArea):
         self._series_widgets.remove(sw)
         sw.setParent(None)  # type: ignore[arg-type]
         sw.deleteLater()
+        self._reindex_series()
+        self.config_changed.emit()
+
+    def _populate_series_widget(self, sw: "SeriesWidget", series: SeriesData) -> None:
+        style_list = TH1F_DRAW_STYLES if self._plot_type.startswith("TH1F") else TGRAPH_DRAW_STYLES
+        sw.name_edit.setText(series.name)
+        sw.text_edit.setPlainText(series.raw_text)
+        sw._color_hex = series.color_hex
+        sw._color_root = series.color_index
+        sw._update_color_button()
+        for mi, (_, mval) in enumerate(ROOT_MARKERS):
+            if mval == series.marker_style:
+                sw.marker_combo.setCurrentIndex(mi)
+                break
+        for si, (_, sval) in enumerate(style_list):
+            if sval == series.draw_style:
+                sw.style_combo.setCurrentIndex(si)
+                break
+        sw.lw_spin.setValue(series.line_width)
+        sw.ms_spin.setValue(series.marker_size)
+        sw.fit_cb.setChecked(series.fit_enabled)
+        func = series.fit_function
+        if func in FIT_FUNCTIONS and func != "Custom...":
+            sw.fit_func_combo.setCurrentIndex(FIT_FUNCTIONS.index(func))
+            sw.fit_formula_edit.setVisible(False)
+        else:
+            sw.fit_func_combo.setCurrentIndex(FIT_FUNCTIONS.index("Custom..."))
+            sw.fit_formula_edit.setText(func)
+        sw.fit_xmin_spin.setValue(series.fit_x_min)
+        sw.fit_xmax_spin.setValue(series.fit_x_max)
+        sw.fit_result_lbl.hide()
+        if series.use_root and series.root_path:
+            keys = _browse_root_file(series.root_path)
+            sw._root_full_path = series.root_path
+            sw._root_keys = keys
+            sw._root_file_label.setText(os.path.basename(series.root_path))
+            sw._root_file_label.setToolTip(series.root_path)
+            sw._root_obj_combo.blockSignals(True)
+            sw._root_obj_combo.clear()
+            for kname, cls in keys:
+                sw._root_obj_combo.addItem(f"{kname}  [{cls}]")
+            sw._root_obj_combo.blockSignals(False)
+            for j, (kname, _) in enumerate(keys):
+                if kname == series.root_object:
+                    sw._root_obj_combo.setCurrentIndex(j)
+                    break
+            sw._on_root_obj_changed()
+            for cb, val in [(sw._root_x_combo, series.root_x_branch),
+                            (sw._root_y_combo, series.root_y_branch),
+                            (sw._root_w_combo, series.root_w_branch)]:
+                for j in range(cb.count()):
+                    if cb.itemData(j) == val:
+                        cb.setCurrentIndex(j)
+                        break
+            sw.root_radio.setChecked(True)
+        elif series.use_csv and series.csv_path:
+            sw._csv_full_path = series.csv_path
+            sw.csv_path_label.setText(os.path.basename(series.csv_path))
+            sw.csv_path_label.setToolTip(series.csv_path)
+            sw.csv_radio.setChecked(True)
+
+    def _duplicate_series(self, source_sw: "SeriesWidget") -> None:
+        source_data = source_sw.get_series_data()
+        dup = SeriesData(**{**asdict(source_data), "name": source_data.name + " (copy)"})
+        idx = len(self._series_widgets)
+        sw = SeriesWidget(idx, self._plot_type, self)
+        sw.changed.connect(self.config_changed)
+        sw.remove_btn.clicked.connect(lambda checked=False, w=sw: self._remove_series(w))
+        sw.duplicate_btn.clicked.connect(lambda checked=False, w=sw: self._duplicate_series(w))
+        self._populate_series_widget(sw, dup)
+        self._series_widgets.append(sw)
+        self._series_layout.addWidget(sw)
+        self._reindex_series()
         self.config_changed.emit()
 
     def apply_config(self, config: PlotConfig) -> None:
@@ -2454,69 +2560,19 @@ class PlotSettingsPanel(QScrollArea):
             self._series_widgets.clear()
 
             series_list = config.series if config.series else [SeriesData()]
-            style_list = (
-                TH1F_DRAW_STYLES if config.plot_type.startswith("TH1F") else TGRAPH_DRAW_STYLES
-            )
             for series in series_list:
                 sw = SeriesWidget(len(self._series_widgets), config.plot_type, self)
                 sw.changed.connect(self.config_changed)
                 sw.remove_btn.clicked.connect(
                     lambda checked=False, w=sw: self._remove_series(w)
                 )
-                sw.name_edit.setText(series.name)
-                sw.text_edit.setPlainText(series.raw_text)
-                sw._color_hex = series.color_hex
-                sw._color_root = series.color_index
-                sw._update_color_button()
-                for mi, (_, mval) in enumerate(ROOT_MARKERS):
-                    if mval == series.marker_style:
-                        sw.marker_combo.setCurrentIndex(mi)
-                        break
-                for si, (_, sval) in enumerate(style_list):
-                    if sval == series.draw_style:
-                        sw.style_combo.setCurrentIndex(si)
-                        break
-                sw.lw_spin.setValue(series.line_width)
-                sw.ms_spin.setValue(series.marker_size)
-                # Fit settings
-                sw.fit_cb.setChecked(series.fit_enabled)
-                func = series.fit_function
-                if func in FIT_FUNCTIONS and func != "Custom...":
-                    sw.fit_func_combo.setCurrentIndex(FIT_FUNCTIONS.index(func))
-                    sw.fit_formula_edit.setVisible(False)
-                else:
-                    sw.fit_func_combo.setCurrentIndex(FIT_FUNCTIONS.index("Custom..."))
-                    sw.fit_formula_edit.setText(func)
-                sw.fit_xmin_spin.setValue(series.fit_x_min)
-                sw.fit_xmax_spin.setValue(series.fit_x_max)
-                sw.fit_result_lbl.hide()
-                # Restore ROOT source if applicable
-                if series.use_root and series.root_path:
-                    keys = _browse_root_file(series.root_path)
-                    sw._root_full_path = series.root_path
-                    sw._root_keys = keys
-                    sw._root_file_label.setText(os.path.basename(series.root_path))
-                    sw._root_file_label.setToolTip(series.root_path)
-                    sw._root_obj_combo.blockSignals(True)
-                    sw._root_obj_combo.clear()
-                    for kname, cls in keys:
-                        sw._root_obj_combo.addItem(f"{kname}  [{cls}]")
-                    sw._root_obj_combo.blockSignals(False)
-                    for j, (kname, _) in enumerate(keys):
-                        if kname == series.root_object:
-                            sw._root_obj_combo.setCurrentIndex(j)
-                            break
-                    sw._on_root_obj_changed()
-                    for cb, val in [(sw._root_x_combo, series.root_x_branch),
-                                    (sw._root_y_combo, series.root_y_branch),
-                                    (sw._root_w_combo, series.root_w_branch)]:
-                        for j in range(cb.count()):
-                            if cb.itemData(j) == val:
-                                cb.setCurrentIndex(j)
-                                break
-                    sw.root_radio.setChecked(True)
+                sw.duplicate_btn.clicked.connect(
+                    lambda checked=False, w=sw: self._duplicate_series(w)
+                )
+                self._populate_series_widget(sw, series)
                 self._series_widgets.append(sw)
                 self._series_layout.addWidget(sw)
+            self._reindex_series()
         finally:
             self.blockSignals(False)
         self.config_changed.emit()
@@ -2585,6 +2641,14 @@ class PlotTab(QWidget):
         self._debounce.setInterval(DEBOUNCE_MS)
         self._debounce.timeout.connect(self._do_render)
 
+        self._undo_stack: List[PlotConfig] = []
+        self._redo_stack: List[PlotConfig] = []
+        self._applying_history = False
+        self._undo_debounce = QTimer(self)
+        self._undo_debounce.setSingleShot(True)
+        self._undo_debounce.setInterval(800)
+        self._undo_debounce.timeout.connect(self._save_undo_point)
+
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -2598,24 +2662,39 @@ class PlotTab(QWidget):
 
         self.update_btn = QPushButton("Update Plot")
         self.update_btn.setFixedHeight(28)
+        self.update_btn.setShortcut(QKeySequence("Ctrl+Return"))
+        self.update_btn.setToolTip("Re-render the plot (Ctrl+Return)")
         self.update_btn.clicked.connect(self._do_render)
 
-        self.export_btn = QPushButton("Export PDF...")
+        self.export_btn = QPushButton("Export PDF…")
         self.export_btn.setFixedHeight(28)
         self.export_btn.clicked.connect(self._export_pdf)
         self.export_btn.setEnabled(False)
 
-        self.export_c_btn = QPushButton("Export .C...")
+        self.export_png_btn = QPushButton("Export PNG…")
+        self.export_png_btn.setFixedHeight(28)
+        self.export_png_btn.clicked.connect(self._export_png)
+        self.export_png_btn.setEnabled(False)
+
+        self.export_c_btn = QPushButton("Export .C…")
         self.export_c_btn.setFixedHeight(28)
         self.export_c_btn.clicked.connect(self._export_macro)
         self.export_c_btn.setEnabled(False)
 
-        self.export_root_btn = QPushButton("Export .root...")
+        self.export_root_btn = QPushButton("Export .root…")
         self.export_root_btn.setFixedHeight(28)
         self.export_root_btn.clicked.connect(self._export_root_file)
         self.export_root_btn.setEnabled(False)
 
-        self.load_c_btn = QPushButton("Load .C...")
+        self.save_config_btn = QPushButton("Save Config…")
+        self.save_config_btn.setFixedHeight(28)
+        self.save_config_btn.clicked.connect(self._save_config_action)
+
+        self.load_config_btn = QPushButton("Load Config…")
+        self.load_config_btn.setFixedHeight(28)
+        self.load_config_btn.clicked.connect(self._load_config_action)
+
+        self.load_c_btn = QPushButton("Load .C…")
         self.load_c_btn.setFixedHeight(28)
         self.load_c_btn.clicked.connect(self._load_macro_action)
 
@@ -2626,8 +2705,11 @@ class PlotTab(QWidget):
 
         toolbar.addWidget(self.update_btn)
         toolbar.addWidget(self.export_btn)
+        toolbar.addWidget(self.export_png_btn)
         toolbar.addWidget(self.export_c_btn)
         toolbar.addWidget(self.export_root_btn)
+        toolbar.addWidget(self.save_config_btn)
+        toolbar.addWidget(self.load_config_btn)
         toolbar.addWidget(self.load_c_btn)
         toolbar.addStretch()
         toolbar.addWidget(self.status_label)
@@ -2657,10 +2739,49 @@ class PlotTab(QWidget):
 
     def _on_config_changed(self) -> None:
         self._debounce.start()
+        if not self._applying_history:
+            self._undo_debounce.start()
+            self._redo_stack.clear()
+
+    def _set_status(self, msg: str, level: str = "ok") -> None:
+        _colors = {"ok": "#888", "warn": "#cc8800", "error": "#cc3333"}
+        color = _colors.get(level, "#888")
+        self.status_label.setStyleSheet(
+            f"color: {color}; font-style: italic; font-size: 12px;"
+        )
+        self.status_label.setText(msg)
+        self.status_label.setToolTip(msg)
+
+    def _save_undo_point(self) -> None:
+        self._undo_stack.append(copy.deepcopy(self.settings.get_config()))
+        if len(self._undo_stack) > 50:
+            self._undo_stack.pop(0)
+
+    def undo(self) -> None:
+        if not self._undo_stack:
+            return
+        self._undo_debounce.stop()
+        current = copy.deepcopy(self.settings.get_config())
+        self._redo_stack.append(current)
+        self._applying_history = True
+        self.settings.apply_config(self._undo_stack.pop())
+        self._applying_history = False
+
+    def redo(self) -> None:
+        if not self._redo_stack:
+            return
+        self._undo_debounce.stop()
+        current = copy.deepcopy(self.settings.get_config())
+        self._undo_stack.append(current)
+        self._applying_history = True
+        self.settings.apply_config(self._redo_stack.pop())
+        self._applying_history = False
 
     def _do_render(self) -> None:
         self._debounce.stop()
         config = self.settings.get_config()
+        self._set_status("Rendering…")
+        QApplication.processEvents()
 
         self._delete_temp_png()
         try:
@@ -2681,37 +2802,27 @@ class PlotTab(QWidget):
                 if fit_i < len(sws):
                     sws[fit_i].set_fit_result(fit_text)
             self.export_btn.setEnabled(True)
+            self.export_png_btn.setEnabled(True)
             self.export_c_btn.setEnabled(True)
             self.export_root_btn.setEnabled(True)
             if warnings:
-                msg = ";  ".join(warnings)
-                self.status_label.setStyleSheet(
-                    "color: #cc8800; font-style: italic; font-size: 12px;"
-                )
-                self.status_label.setText(f"Warning: {msg}")
+                self._set_status("Warning: " + ";  ".join(warnings), "warn")
             else:
-                self.status_label.setStyleSheet(
-                    "color: #888; font-style: italic; font-size: 12px;"
-                )
-                self.status_label.setText("")
+                self._set_status("")
         except PlotError as exc:
             self.preview.clear_plot()
             self.export_btn.setEnabled(False)
+            self.export_png_btn.setEnabled(False)
             self.export_c_btn.setEnabled(False)
             self.export_root_btn.setEnabled(False)
-            self.status_label.setStyleSheet(
-                "color: #cc3333; font-style: italic; font-size: 12px;"
-            )
-            self.status_label.setText(f"Error: {exc}")
+            self._set_status(f"Error: {exc}", "error")
         except Exception as exc:
             self.preview.clear_plot()
             self.export_btn.setEnabled(False)
+            self.export_png_btn.setEnabled(False)
             self.export_c_btn.setEnabled(False)
             self.export_root_btn.setEnabled(False)
-            self.status_label.setStyleSheet(
-                "color: #cc3333; font-style: italic; font-size: 12px;"
-            )
-            self.status_label.setText(f"Unexpected error: {exc}")
+            self._set_status(f"Unexpected error: {exc}", "error")
 
     def _on_legend_moved(self, lx: float, ly: float) -> None:
         config = self.settings.get_config()
@@ -2741,9 +2852,27 @@ class PlotTab(QWidget):
         try:
             export_pdf(config, path)
             self._remember(path)
-            self.status_label.setText(f"Saved: {os.path.basename(path)}")
+            self._set_status(f"Saved: {os.path.basename(path)}")
         except PlotError as exc:
             QMessageBox.warning(self, "Export Failed", str(exc))
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Error", f"Unexpected error:\n{exc}")
+
+    def _export_png(self) -> None:
+        if not self._temp_png:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export PNG", self._default_path(".png"), "PNG Files (*.png);;All Files (*)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        import shutil
+        try:
+            shutil.copy2(self._temp_png, path)
+            self._remember(path)
+            self._set_status(f"Saved: {os.path.basename(path)}")
         except Exception as exc:
             QMessageBox.critical(self, "Export Error", f"Unexpected error:\n{exc}")
 
@@ -2759,8 +2888,7 @@ class PlotTab(QWidget):
         try:
             export_macro(config, path)
             self._remember(path)
-            self.status_label.setStyleSheet("color: #888; font-style: italic; font-size: 12px;")
-            self.status_label.setText(f"Saved: {os.path.basename(path)}")
+            self._set_status(f"Saved: {os.path.basename(path)}")
         except PlotError as exc:
             QMessageBox.warning(self, "Export Failed", str(exc))
         except Exception as exc:
@@ -2778,12 +2906,46 @@ class PlotTab(QWidget):
         try:
             export_root(config, path)
             self._remember(path)
-            self.status_label.setStyleSheet("color: #888; font-style: italic; font-size: 12px;")
-            self.status_label.setText(f"Saved: {os.path.basename(path)}")
+            self._set_status(f"Saved: {os.path.basename(path)}")
         except PlotError as exc:
             QMessageBox.warning(self, "Export Failed", str(exc))
         except Exception as exc:
             QMessageBox.critical(self, "Export Error", f"Unexpected error:\n{exc}")
+
+    def _save_config_action(self) -> None:
+        config = self.settings.get_config()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Config", self._default_path(".json"), "JSON Files (*.json);;All Files (*)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        try:
+            _save_config_json(config, path)
+            self._remember(path)
+            self._set_status(f"Saved: {os.path.basename(path)}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Error", f"Unexpected error:\n{exc}")
+
+    def _load_config_action(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Config", self._last_dir, "JSON Files (*.json);;All Files (*)"
+        )
+        if not path:
+            return
+        try:
+            config, warnings = _load_config_json(path)
+            self._remember(path)
+            self.tab_name_changed.emit(self._last_stem)
+            self.settings.apply_config(config)
+            if warnings:
+                self._set_status("Loaded with warnings: " + "; ".join(warnings), "warn")
+            else:
+                self._set_status(f"Loaded: {os.path.basename(path)}")
+            self._do_render()
+        except Exception as exc:
+            QMessageBox.critical(self, "Load Error", f"Unexpected error:\n{exc}")
 
     def _load_macro_action(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -2797,15 +2959,9 @@ class PlotTab(QWidget):
             self.tab_name_changed.emit(self._last_stem)
             self.settings.apply_config(config)
             if warnings:
-                self.status_label.setStyleSheet(
-                    "color: #cc8800; font-style: italic; font-size: 12px;"
-                )
-                self.status_label.setText("Loaded with warnings: " + ";  ".join(warnings))
+                self._set_status("Loaded with warnings: " + ";  ".join(warnings), "warn")
             else:
-                self.status_label.setStyleSheet(
-                    "color: #888; font-style: italic; font-size: 12px;"
-                )
-                self.status_label.setText(f"Loaded: {os.path.basename(path)}")
+                self._set_status(f"Loaded: {os.path.basename(path)}")
             self._do_render()
         except PlotError as exc:
             QMessageBox.warning(self, "Load Failed", str(exc))
@@ -2849,7 +3005,9 @@ class RootPlotterApp(QMainWindow):
 
         self.tab_widget = QTabWidget()
         self.tab_widget.setTabsClosable(True)
+        self.tab_widget.setMovable(True)
         self.tab_widget.tabCloseRequested.connect(self._close_tab)
+        self.tab_widget.tabBar().tabBarDoubleClicked.connect(self._rename_tab_interactive)
 
         add_btn = QPushButton("+")
         add_btn.setFixedSize(28, 24)
@@ -2862,6 +3020,25 @@ class RootPlotterApp(QMainWindow):
         self.tab_widget.setCornerWidget(add_btn, Qt.TopRightCorner)
 
         layout.addWidget(self.tab_widget)
+
+        QShortcut(QKeySequence.Undo, self).activated.connect(self._undo)
+        QShortcut(QKeySequence.Redo, self).activated.connect(self._redo)
+
+    def _rename_tab_interactive(self, index: int) -> None:
+        current = self.tab_widget.tabText(index)
+        text, ok = QInputDialog.getText(self, "Rename Tab", "Tab name:", text=current)
+        if ok and text.strip():
+            self.tab_widget.setTabText(index, text.strip())
+
+    def _undo(self) -> None:
+        tab = self.tab_widget.currentWidget()
+        if isinstance(tab, PlotTab):
+            tab.undo()
+
+    def _redo(self) -> None:
+        tab = self.tab_widget.currentWidget()
+        if isinstance(tab, PlotTab):
+            tab.redo()
 
     def _add_tab(self) -> None:
         self._tab_counter += 1
