@@ -127,6 +127,12 @@ class SeriesData:
     fit_function: str   = "gaus"
     fit_x_min:    float = 0.0
     fit_x_max:    float = 0.0
+    root_path:      str  = ""
+    root_object:    str  = ""
+    root_x_branch:  str  = ""
+    root_y_branch:  str  = ""
+    root_w_branch:  str  = ""
+    use_root:       bool = False
 
 
 @dataclass
@@ -426,7 +432,128 @@ def _color_to_hex(color_index: int) -> str:
     )
 
 
+_MAX_TREE_ROWS = 500_000
+
+
+def _browse_root_file(path: str) -> List[Tuple[str, str]]:
+    """Return [(key_name, class_name), ...] for all browsable top-level objects."""
+    BROWSABLE = ("TH1", "TH2", "TGraph", "TMultiGraph", "TTree", "TNtuple")
+    results: List[Tuple[str, str]] = []
+    f = ROOT.TFile.Open(path, "READ")
+    if not f or f.IsZombie():
+        return results
+    for key in f.GetListOfKeys():
+        cls = key.GetClassName()
+        if any(cls.startswith(p) for p in BROWSABLE):
+            results.append((key.GetName(), cls))
+    f.Close()
+    return results
+
+
+def _get_tree_branches(path: str, tree_key: str) -> List[Tuple[str, str]]:
+    """Return [(branch_name, type_name), ...] for all scalar leaves of a TTree."""
+    f = ROOT.TFile.Open(path, "READ")
+    tree = f.Get(tree_key)
+    result = [(leaf.GetName(), leaf.GetTypeName()) for leaf in tree.GetListOfLeaves()]
+    f.Close()
+    return result
+
+
+def _load_root_1d(series: "SeriesData") -> List[Tuple[float, float]]:
+    """(value, weight) pairs — for TH1F mode."""
+    f = ROOT.TFile.Open(series.root_path, "READ")
+    obj = f.Get(series.root_object)
+    if not obj:
+        f.Close()
+        raise PlotError(f"Object '{series.root_object}' not found in {series.root_path}")
+    cls = obj.ClassName()
+    result: List[Tuple[float, float]] = []
+    if cls.startswith("TH1"):
+        for b in range(1, obj.GetNbinsX() + 1):
+            c = obj.GetBinContent(b)
+            if c != 0.0:
+                result.append((obj.GetXaxis().GetBinCenter(b), c))
+    elif cls in ("TTree", "TNtuple"):
+        xb = series.root_x_branch
+        wb = series.root_w_branch
+        for i in range(min(obj.GetEntries(), _MAX_TREE_ROWS)):
+            obj.GetEntry(i)
+            w = float(getattr(obj, wb)) if wb else 1.0
+            result.append((float(getattr(obj, xb)), w))
+    f.Close()
+    return result
+
+
+def _load_root_2col(series: "SeriesData") -> List[Tuple[float, float, float, float]]:
+    """(x, y, ex, ey) — for TGraph mode."""
+    f = ROOT.TFile.Open(series.root_path, "READ")
+    obj = f.Get(series.root_object)
+    if not obj:
+        f.Close()
+        raise PlotError(f"Object '{series.root_object}' not found in {series.root_path}")
+    cls = obj.ClassName()
+    result: List[Tuple[float, float, float, float]] = []
+    if cls.startswith("TGraphErrors"):
+        xs, ys, exs, eys = obj.GetX(), obj.GetY(), obj.GetEX(), obj.GetEY()
+        for j in range(obj.GetN()):
+            result.append((xs[j], ys[j], exs[j], eys[j]))
+    elif cls.startswith("TGraph"):
+        xs, ys = obj.GetX(), obj.GetY()
+        for j in range(obj.GetN()):
+            result.append((xs[j], ys[j], 0.0, 0.0))
+    elif cls.startswith("TMultiGraph"):
+        for g in obj.GetListOfGraphs():
+            gxs, gys = g.GetX(), g.GetY()
+            has_e = "Errors" in g.ClassName()
+            gexs = g.GetEX() if has_e else None
+            geys = g.GetEY() if has_e else None
+            for j in range(g.GetN()):
+                ex = gexs[j] if gexs else 0.0
+                ey = geys[j] if geys else 0.0
+                result.append((gxs[j], gys[j], ex, ey))
+    elif cls.startswith("TH1"):
+        for b in range(1, obj.GetNbinsX() + 1):
+            c = obj.GetBinContent(b)
+            if c != 0.0:
+                result.append((obj.GetXaxis().GetBinCenter(b), c, 0.0, 0.0))
+    elif cls in ("TTree", "TNtuple"):
+        xb, yb = series.root_x_branch, series.root_y_branch
+        for i in range(min(obj.GetEntries(), _MAX_TREE_ROWS)):
+            obj.GetEntry(i)
+            result.append((float(getattr(obj, xb)), float(getattr(obj, yb)), 0.0, 0.0))
+    f.Close()
+    return result
+
+
+def _load_root_3col(series: "SeriesData") -> List[Tuple[float, float, float]]:
+    """(x, y, z) — for TH2F mode."""
+    f = ROOT.TFile.Open(series.root_path, "READ")
+    obj = f.Get(series.root_object)
+    if not obj:
+        f.Close()
+        raise PlotError(f"Object '{series.root_object}' not found in {series.root_path}")
+    result: List[Tuple[float, float, float]] = []
+    if obj.ClassName().startswith("TH2"):
+        for ix in range(1, obj.GetNbinsX() + 1):
+            for iy in range(1, obj.GetNbinsY() + 1):
+                result.append((
+                    obj.GetXaxis().GetBinCenter(ix),
+                    obj.GetYaxis().GetBinCenter(iy),
+                    obj.GetBinContent(ix, iy),
+                ))
+    elif obj.ClassName() in ("TTree", "TNtuple"):
+        xb, yb, wb = series.root_x_branch, series.root_y_branch, series.root_w_branch
+        for i in range(min(obj.GetEntries(), _MAX_TREE_ROWS)):
+            obj.GetEntry(i)
+            z = float(getattr(obj, wb)) if wb else 1.0
+            result.append((float(getattr(obj, xb)), float(getattr(obj, yb)), z))
+    f.Close()
+    return result
+
+
 def _get_1d_data(series: SeriesData) -> List[Tuple[float, float]]:
+    if series.use_root:
+        return _load_root_1d(series)
     if series.use_csv:
         if not series.csv_path:
             raise PlotError("No CSV file selected.")
@@ -435,6 +562,8 @@ def _get_1d_data(series: SeriesData) -> List[Tuple[float, float]]:
 
 
 def _get_2col_data(series: SeriesData) -> List[Tuple[float, float, float, float]]:
+    if series.use_root:
+        return _load_root_2col(series)
     if series.use_csv:
         if not series.csv_path:
             raise PlotError("No CSV file selected.")
@@ -443,6 +572,8 @@ def _get_2col_data(series: SeriesData) -> List[Tuple[float, float, float, float]
 
 
 def _get_3col_data(series: SeriesData) -> List[Tuple[float, float, float]]:
+    if series.use_root:
+        return _load_root_3col(series)
     if series.use_csv:
         if not series.csv_path:
             raise PlotError("No CSV file selected.")
@@ -1583,6 +1714,8 @@ class SeriesWidget(QWidget):
         self._color_hex = ROOT_COLORS[index % len(ROOT_COLORS)][2]
         self._color_root = ROOT_COLORS[index % len(ROOT_COLORS)][1]
         self._csv_full_path = ""
+        self._root_full_path: str = ""
+        self._root_keys: List[Tuple[str, str]] = []
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -1704,14 +1837,18 @@ class SeriesWidget(QWidget):
         input_toggle = QHBoxLayout()
         self.paste_radio = QRadioButton("Paste data")
         self.csv_radio = QRadioButton("Load CSV")
+        self.root_radio = QRadioButton("ROOT File")
         self.paste_radio.setChecked(True)
         self.paste_radio.toggled.connect(self._toggle_input_mode)
+        self.csv_radio.toggled.connect(self._toggle_input_mode)
+        self.root_radio.toggled.connect(self._toggle_input_mode)
         input_toggle.addWidget(self.paste_radio)
         input_toggle.addWidget(self.csv_radio)
+        input_toggle.addWidget(self.root_radio)
         input_toggle.addStretch()
         layout.addLayout(input_toggle)
 
-        # Stacked widget: paste | CSV
+        # Stacked widget: paste | CSV | ROOT
         self.input_stack = QStackedWidget()
 
         paste_page = QWidget()
@@ -1736,6 +1873,50 @@ class SeriesWidget(QWidget):
         csv_row.addWidget(self.csv_browse_btn)
         csv_layout.addLayout(csv_row)
         self.input_stack.addWidget(csv_page)
+
+        # ROOT File page (index 2)
+        root_page = QWidget()
+        root_vbox = QVBoxLayout(root_page)
+        root_vbox.setContentsMargins(0, 0, 0, 0)
+        root_vbox.setSpacing(4)
+
+        file_row = QHBoxLayout()
+        self._root_browse_btn = QPushButton("Browse .root…")
+        self._root_file_label = QLabel("No file selected")
+        self._root_file_label.setWordWrap(True)
+        file_row.addWidget(self._root_browse_btn)
+        file_row.addWidget(self._root_file_label, 1)
+        root_vbox.addLayout(file_row)
+
+        obj_row = QHBoxLayout()
+        obj_row.addWidget(QLabel("Object:"))
+        self._root_obj_combo = QComboBox()
+        obj_row.addWidget(self._root_obj_combo, 1)
+        root_vbox.addLayout(obj_row)
+
+        self._root_branch_widget = QWidget()
+        bvbox = QVBoxLayout(self._root_branch_widget)
+        bvbox.setContentsMargins(0, 0, 0, 0)
+        bvbox.setSpacing(2)
+        self._root_x_combo = QComboBox()
+        self._root_y_combo = QComboBox()
+        self._root_w_combo = QComboBox()
+        for lbl, cb in [("X / Value:", self._root_x_combo),
+                         ("Y branch:", self._root_y_combo),
+                         ("W / Z branch:", self._root_w_combo)]:
+            brow = QHBoxLayout()
+            lbl_w = QLabel(lbl)
+            lbl_w.setFixedWidth(72)
+            brow.addWidget(lbl_w)
+            brow.addWidget(cb, 1)
+            bvbox.addLayout(brow)
+        self._root_branch_widget.hide()
+        root_vbox.addWidget(self._root_branch_widget)
+
+        self.input_stack.addWidget(root_page)
+
+        self._root_browse_btn.clicked.connect(self._browse_root)
+        self._root_obj_combo.currentIndexChanged.connect(self._on_root_obj_changed)
 
         layout.addWidget(self.input_stack)
 
@@ -1802,7 +1983,12 @@ class SeriesWidget(QWidget):
         self.fit_result_lbl.show()
 
     def _toggle_input_mode(self) -> None:
-        self.input_stack.setCurrentIndex(0 if self.paste_radio.isChecked() else 1)
+        if self.paste_radio.isChecked():
+            self.input_stack.setCurrentIndex(0)
+        elif self.csv_radio.isChecked():
+            self.input_stack.setCurrentIndex(1)
+        else:
+            self.input_stack.setCurrentIndex(2)
         self.changed.emit()
 
     def _browse_csv(self) -> None:
@@ -1814,6 +2000,48 @@ class SeriesWidget(QWidget):
             self.csv_path_label.setText(os.path.basename(path))
             self.csv_path_label.setToolTip(path)
             self.changed.emit()
+
+    def _browse_root(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open ROOT File", "", "ROOT Files (*.root);;All Files (*)"
+        )
+        if not path:
+            return
+        keys = _browse_root_file(path)
+        if not keys:
+            QMessageBox.warning(self, "ROOT File", "No browsable objects found in file.")
+            return
+        self._root_full_path = path
+        self._root_keys = keys
+        self._root_file_label.setText(os.path.basename(path))
+        self._root_file_label.setToolTip(path)
+        self._root_obj_combo.blockSignals(True)
+        self._root_obj_combo.clear()
+        for kname, cls in keys:
+            self._root_obj_combo.addItem(f"{kname}  [{cls}]")
+        self._root_obj_combo.blockSignals(False)
+        self._on_root_obj_changed()
+        self.changed.emit()
+
+    def _on_root_obj_changed(self) -> None:
+        idx = self._root_obj_combo.currentIndex()
+        if idx < 0 or idx >= len(self._root_keys):
+            self._root_branch_widget.hide()
+            return
+        _, cls = self._root_keys[idx]
+        is_tree = cls in ("TTree", "TNtuple")
+        self._root_branch_widget.setVisible(is_tree)
+        if is_tree:
+            branches = _get_tree_branches(self._root_full_path, self._root_keys[idx][0])
+            for cb in (self._root_x_combo, self._root_y_combo, self._root_w_combo):
+                cb.clear()
+            self._root_y_combo.addItem("— none —", "")
+            self._root_w_combo.addItem("— none —", "")
+            for bname, btype in branches:
+                label = f"{bname} ({btype})"
+                for cb in (self._root_x_combo, self._root_y_combo, self._root_w_combo):
+                    cb.addItem(label, bname)
+        self.changed.emit()
 
     def _pick_color(self) -> None:
         initial = QColor(self._color_hex)
@@ -1853,6 +2081,14 @@ class SeriesWidget(QWidget):
         if fit_func_text == "Custom...":
             fit_func_text = self.fit_formula_edit.text().strip() or "gaus"
 
+        root_obj_idx = self._root_obj_combo.currentIndex()
+        root_object = self._root_keys[root_obj_idx][0] if self._root_keys and root_obj_idx >= 0 else ""
+        root_x_branch = self._root_x_combo.currentData() or ""
+        root_y_val = self._root_y_combo.currentData()
+        root_y_branch = root_y_val if root_y_val else ""
+        root_w_val = self._root_w_combo.currentData()
+        root_w_branch = root_w_val if root_w_val else ""
+
         return SeriesData(
             name=self.name_edit.text() or f"Series {self._index + 1}",
             raw_text=self.text_edit.toPlainText(),
@@ -1869,6 +2105,12 @@ class SeriesWidget(QWidget):
             fit_function=fit_func_text,
             fit_x_min=self.fit_xmin_spin.value(),
             fit_x_max=self.fit_xmax_spin.value(),
+            root_path=self._root_full_path,
+            root_object=root_object,
+            root_x_branch=root_x_branch,
+            root_y_branch=root_y_branch,
+            root_w_branch=root_w_branch,
+            use_root=self.root_radio.isChecked(),
         )
 
 
@@ -2248,6 +2490,31 @@ class PlotSettingsPanel(QScrollArea):
                 sw.fit_xmin_spin.setValue(series.fit_x_min)
                 sw.fit_xmax_spin.setValue(series.fit_x_max)
                 sw.fit_result_lbl.hide()
+                # Restore ROOT source if applicable
+                if series.use_root and series.root_path:
+                    keys = _browse_root_file(series.root_path)
+                    sw._root_full_path = series.root_path
+                    sw._root_keys = keys
+                    sw._root_file_label.setText(os.path.basename(series.root_path))
+                    sw._root_file_label.setToolTip(series.root_path)
+                    sw._root_obj_combo.blockSignals(True)
+                    sw._root_obj_combo.clear()
+                    for kname, cls in keys:
+                        sw._root_obj_combo.addItem(f"{kname}  [{cls}]")
+                    sw._root_obj_combo.blockSignals(False)
+                    for j, (kname, _) in enumerate(keys):
+                        if kname == series.root_object:
+                            sw._root_obj_combo.setCurrentIndex(j)
+                            break
+                    sw._on_root_obj_changed()
+                    for cb, val in [(sw._root_x_combo, series.root_x_branch),
+                                    (sw._root_y_combo, series.root_y_branch),
+                                    (sw._root_w_combo, series.root_w_branch)]:
+                        for j in range(cb.count()):
+                            if cb.itemData(j) == val:
+                                cb.setCurrentIndex(j)
+                                break
+                    sw.root_radio.setChecked(True)
                 self._series_widgets.append(sw)
                 self._series_layout.addWidget(sw)
         finally:
