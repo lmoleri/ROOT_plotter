@@ -28,9 +28,12 @@ from PyQt5.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -141,6 +144,51 @@ class SeriesData:
 
 
 @dataclass
+class AxisStyle:
+    title_size: float = 0.048
+    label_size: float = 0.042
+    label_offset: float = 0.005
+    tick_length: float = 0.03
+    ndivisions: int = 510
+    center_title: bool = False
+
+
+@dataclass
+class StyleOptions:
+    """Internal attributes of drawn objects, edited from the Style dialog."""
+    font: int = 42
+    right_margin: float = 0.10
+    top_margin: float = 0.10
+    frame_line_width: int = 1
+    ticks_opposite: bool = True
+    max_digits: int = 5
+    axis_x: AxisStyle = field(default_factory=AxisStyle)
+    axis_y: AxisStyle = field(default_factory=AxisStyle)
+    axis_z: AxisStyle = field(default_factory=AxisStyle)
+    title_size: float = 0.052
+    title_align: str = "center"
+    legend_text_size: float = 0.038
+    legend_width: float = 0.27
+    legend_row_height: float = 0.07
+    legend_symbol_width: float = 0.2
+    legend_columns: int = 1
+    legend_border: int = 0
+    legend_fill: bool = False
+    legend_header_size: float = 0.0    # 0 = same as entries
+    legend_header_bold: bool = False
+    legend_header_align: str = "center"
+    legend_header_gap: float = 0.005
+    fit_eq_text_size: float = 0.035
+    fit_eq_border: int = 1
+    fit_eq_fill: bool = True
+    latex_text_size: float = 0.040
+    latex_border: int = 0
+    latex_fill: bool = False
+    fit_line_style: int = 2
+    fit_line_width: int = 0            # 0 = series width + 1
+
+
+@dataclass
 class PlotConfig:
     plot_type: str = "TH1F (1D Histogram)"
     title: str = ""
@@ -174,6 +222,7 @@ class PlotConfig:
     latex_y: float = 0.88
     series: List[SeriesData] = field(default_factory=lambda: [SeriesData()])
     th2f_draw_option: str = "COLZ"
+    style: StyleOptions = field(default_factory=StyleOptions)
 
 
 # ---------------------------------------------------------------------------
@@ -478,12 +527,18 @@ def _format_fit_equation(tf1, formula: str) -> str:
     return f"f(x) = {expr}"
 
 
-_FIT_EQ_TEXT_SIZE = 0.035
+def _apply_frame(pave, border: int, fill: bool) -> None:
+    """Frame line width (0 = no frame) and white-vs-transparent fill for a TPave."""
+    pave.SetBorderSize(1 if border > 0 else 0)
+    pave.SetLineWidth(max(1, border))
+    pave.SetFillColor(ROOT.kWhite)
+    pave.SetFillStyle(1001 if fill else 0)
 
 
-def _build_fit_eq_pave(eq_lines: list, x1: float, y2: float):
+def _build_fit_eq_pave(eq_lines: list, x1: float, y2: float, style: StyleOptions):
     """Create a TPaveText with one equation per (name, eq, color) entry, sized to fit."""
     import ctypes
+    size = style.fit_eq_text_size
     multi = len(eq_lines) > 1
     texts = [f"{name}:  {eq}" if multi else eq for name, eq, _c in eq_lines]
     colors = [c for _n, _e, c in eq_lines]
@@ -491,27 +546,25 @@ def _build_fit_eq_pave(eq_lines: list, x1: float, y2: float):
     max_w, line_h = 0.0, 0.0
     for t in texts:
         lat = ROOT.TLatex(0, 0, t)
-        lat.SetTextFont(42)
-        lat.SetTextSize(_FIT_EQ_TEXT_SIZE)
+        lat.SetTextFont(style.font)
+        lat.SetTextSize(size)
         w, h = ctypes.c_uint(0), ctypes.c_uint(0)
         try:
             lat.GetBoundingBox(w, h)
             max_w = max(max_w, w.value / CANVAS_WIDTH)
             line_h = max(line_h, h.value / CANVAS_HEIGHT)
         except Exception:
-            max_w = max(max_w, 0.55 * _FIT_EQ_TEXT_SIZE * len(t))
-            line_h = max(line_h, 1.6 * _FIT_EQ_TEXT_SIZE)
-    line_h = max(line_h, _FIT_EQ_TEXT_SIZE)
+            max_w = max(max_w, 0.55 * size * len(t))
+            line_h = max(line_h, 1.6 * size)
+    line_h = max(line_h, size)
 
     x2 = min(0.99, x1 + max_w + 0.04)
     y1 = max(0.01, y2 - len(texts) * line_h * 1.5 - 0.015)
     pave = ROOT.TPaveText(x1, y1, x2, y2, "NDC")
-    pave.SetFillColor(ROOT.kWhite)
-    pave.SetFillStyle(1001)
-    pave.SetBorderSize(1)
+    _apply_frame(pave, style.fit_eq_border, style.fit_eq_fill)
     pave.SetTextAlign(12 if multi else 22)
-    pave.SetTextFont(42)
-    pave.SetTextSize(_FIT_EQ_TEXT_SIZE)
+    pave.SetTextFont(style.font)
+    pave.SetTextSize(size)
     pave.SetMargin(0.03)
     for t, color in zip(texts, colors):
         pave.AddText(t).SetTextColor(color)
@@ -652,6 +705,19 @@ def _save_config_json(config: "PlotConfig", path: str) -> None:
         json.dump(asdict(config), fp, indent=2)
 
 
+def _style_from_dict(data: dict) -> StyleOptions:
+    """Build StyleOptions from a JSON dict, ignoring unknown keys."""
+    known = {fi.name for fi in dc_fields(StyleOptions)}
+    known_a = {fi.name for fi in dc_fields(AxisStyle)}
+    kw = {k: v for k, v in data.items() if k in known}
+    for ax in ("axis_x", "axis_y", "axis_z"):
+        if isinstance(kw.get(ax), dict):
+            kw[ax] = AxisStyle(**{k: v for k, v in kw[ax].items() if k in known_a})
+        else:
+            kw.pop(ax, None)
+    return StyleOptions(**kw)
+
+
 def _load_config_json(path: str) -> Tuple["PlotConfig", List[str]]:
     warnings: List[str] = []
     with open(path) as fp:
@@ -661,9 +727,10 @@ def _load_config_json(path: str) -> Tuple["PlotConfig", List[str]]:
     for s in data.pop("series", []):
         filtered = {k: v for k, v in s.items() if k in known_s}
         series_list.append(SeriesData(**filtered))
+    style = _style_from_dict(data.pop("style", None) or {})
     known_c = {fi.name for fi in dc_fields(PlotConfig)}
     filtered_data = {k: v for k, v in data.items() if k in known_c}
-    return PlotConfig(**filtered_data, series=series_list), warnings
+    return PlotConfig(**filtered_data, series=series_list, style=style), warnings
 
 
 def _get_1d_data(series: SeriesData) -> List[Tuple[float, float]]:
@@ -696,42 +763,102 @@ def _get_3col_data(series: SeriesData) -> List[Tuple[float, float, float]]:
     return parse_3col_values(series.raw_text)
 
 
-def _build_legend(items: list, mode: str, config: "PlotConfig") -> ROOT.TLegend:
-    n = len(items)
-    x1 = config.legend_x
-    y2 = config.legend_y
-    x2 = min(1.0, x1 + 0.27)
-    y1 = max(0.0, y2 - n * 0.07)
-    leg = ROOT.TLegend(x1, y1, x2, y2)
-    leg.SetBorderSize(0)
-    leg.SetFillStyle(0)
-    leg.SetTextFont(42)
-    leg.SetTextSize(0.038)
-    leg.SetMargin(0.2)          # fixed marker-column fraction — prevents width growth
+_BOLD_FONT = {42: 62, 132: 22, 82: 102}
+_ALIGN_H = {"left": 1, "center": 2, "right": 3}
+
+
+def _legend_geometry(config: "PlotConfig", n_entries: int) -> Tuple[float, float, float, float, float]:
+    """Return (x1, y1, x2, y2, entries_top) in NDC; the header (if any) sits above entries_top."""
+    st = config.style
+    x1, y2 = config.legend_x, config.legend_y
+    x2 = min(1.0, x1 + st.legend_width)
+    entries_top = y2
     if config.legend_title.strip():
-        leg.SetHeader(config.legend_title, "C")
+        hsize = st.legend_header_size or st.legend_text_size
+        entries_top = y2 - 1.3 * hsize - st.legend_header_gap
+    rows = -(-max(1, n_entries) // max(1, st.legend_columns))
+    y1 = max(0.0, entries_top - rows * st.legend_row_height)
+    return x1, y1, x2, y2, entries_top
+
+
+def _draw_legend(drawn: list, items: list, mode: str, config: "PlotConfig") -> None:
+    st = config.style
+    x1, y1, x2, y2, entries_top = _legend_geometry(config, len(items))
+    leg = ROOT.TLegend(x1, y1, x2, entries_top)
+    _apply_frame(leg, st.legend_border, st.legend_fill)
+    leg.SetTextFont(st.font)
+    leg.SetTextSize(st.legend_text_size)
+    leg.SetMargin(st.legend_symbol_width)
+    leg.SetNColumns(max(1, st.legend_columns))
     for obj, series in items:
         if mode == "h":
             entry_style = "f" if series.fill_style > 0 else "l"
         else:
             entry_style = "lp"
         leg.AddEntry(obj, series.name, entry_style)
-    return leg
+    leg.Draw()
+    drawn.append(leg)
+
+    if config.legend_title.strip():
+        h = _ALIGN_H.get(st.legend_header_align, 2)
+        hx = {1: x1 + 0.01, 2: (x1 + x2) / 2, 3: x2 - 0.01}[h]
+        hy = (y2 + entries_top + st.legend_header_gap) / 2
+        lat = ROOT.TLatex(hx, hy, config.legend_title)
+        lat.SetNDC()
+        lat.SetTextAlign(h * 10 + 2)
+        lat.SetTextFont(_BOLD_FONT.get(st.font, st.font) if st.legend_header_bold else st.font)
+        lat.SetTextSize(st.legend_header_size or st.legend_text_size)
+        lat.Draw()
+        drawn.append(lat)
+
+
+def _apply_axis_style(axis, a: AxisStyle, font: int) -> None:
+    axis.SetTitleSize(a.title_size)
+    axis.SetLabelSize(a.label_size)
+    axis.SetLabelOffset(a.label_offset)
+    axis.SetTickLength(a.tick_length)
+    axis.SetNdivisions(a.ndivisions)
+    axis.CenterTitle(a.center_title)
+    axis.SetTitleFont(font)
+    axis.SetLabelFont(font)
+
+
+_measure_canvas = None
+
+
+def _latex_box_geometry(config: PlotConfig) -> Tuple[float, float, float, float, float]:
+    """Return (x1, y1, x2, y2, margin) for the LaTeX text box, sized to its text."""
+    import ctypes
+    global _measure_canvas
+    st = config.style
+    if not ROOT.gPad:
+        _measure_canvas = ROOT.TCanvas("rp_measure", "", CANVAS_WIDTH, CANVAS_HEIGHT)
+    lat = ROOT.TLatex(0, 0, config.latex_text)
+    lat.SetTextFont(st.font)
+    lat.SetTextSize(st.latex_text_size)
+    pad = 0.025
+    w, h = ctypes.c_uint(0), ctypes.c_uint(0)
+    try:
+        lat.GetBoundingBox(w, h)
+        width = w.value / CANVAS_WIDTH + 2 * pad
+    except Exception:
+        width = 0.50
+    x1, y1 = config.latex_x, config.latex_y
+    x2 = min(0.99, x1 + width)
+    return x1, y1, x2, y1 + st.latex_text_size * 1.625, pad / (x2 - x1)
 
 
 def _add_latex_overlay(drawn: list, config: PlotConfig) -> None:
     if not config.latex_text.strip():
         return
-    pave = ROOT.TPaveText(
-        config.latex_x, config.latex_y,
-        config.latex_x + 0.50, config.latex_y + 0.065,
-        "NDC",
-    )
-    pave.SetFillStyle(0)
-    pave.SetBorderSize(0)
+    st = config.style
+    x1, y1, x2, y2, margin = _latex_box_geometry(config)
+    pave = ROOT.TPaveText(x1, y1, x2, y2, "NDC")
+    _apply_frame(pave, st.latex_border, st.latex_fill)
     pave.SetTextAlign(12)
-    pave.SetTextFont(42)
-    pave.SetTextSize(0.040)
+    pave.SetTextFont(st.font)
+    pave.SetTextSize(st.latex_text_size)
+    pave.SetMargin(margin)
     pave.AddText(config.latex_text)
     pave.Draw()
     drawn.append(pave)
@@ -794,6 +921,8 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
     h0.Draw(s0.draw_style)
     h0.GetXaxis().SetTitleOffset(config.x_title_offset)
     h0.GetYaxis().SetTitleOffset(config.y_title_offset)
+    _apply_axis_style(h0.GetXaxis(), config.style.axis_x, config.style.font)
+    _apply_axis_style(h0.GetYaxis(), config.style.axis_y, config.style.font)
     drawn.append(h0)
 
     for h, s in hists[1:]:
@@ -810,8 +939,8 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
             x_hi = series.fit_x_max if use_range else h.GetXaxis().GetXmax()
             tf1 = ROOT.TF1(f"fitf_{uid}_{orig_i}", series.fit_function, x_lo, x_hi)
             tf1.SetLineColor(series.color_index)
-            tf1.SetLineStyle(2)
-            tf1.SetLineWidth(series.line_width + 1)
+            tf1.SetLineStyle(config.style.fit_line_style)
+            tf1.SetLineWidth(config.style.fit_line_width or series.line_width + 1)
             h.Fit(tf1, "QNR" if use_range else "QN")
             tf1.Draw("SAME")
             drawn.append(tf1)
@@ -823,16 +952,14 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
 
     fit_eq_ndc = None
     if eq_lines:
-        pave = _build_fit_eq_pave(eq_lines, config.fit_eq_x, config.fit_eq_y)
+        pave = _build_fit_eq_pave(eq_lines, config.fit_eq_x, config.fit_eq_y, config.style)
         pave.Draw()
         drawn.append(pave)
         canvas.Update()
         fit_eq_ndc = (pave.GetX1NDC(), pave.GetY1NDC(), pave.GetX2NDC(), pave.GetY2NDC())
 
     if config.show_legend:
-        leg = _build_legend(hists, mode="h", config=config)
-        leg.Draw()
-        drawn.append(leg)
+        _draw_legend(drawn, hists, "h", config)
 
     _add_latex_overlay(drawn, config)
     canvas.Modified()
@@ -913,6 +1040,8 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
 
     mg.GetXaxis().SetTitleOffset(config.x_title_offset)
     mg.GetYaxis().SetTitleOffset(config.y_title_offset)
+    _apply_axis_style(mg.GetXaxis(), config.style.axis_x, config.style.font)
+    _apply_axis_style(mg.GetYaxis(), config.style.axis_y, config.style.font)
 
     auto_x = (config.x_min == config.x_max == 0.0)
     auto_y = (config.y_min == config.y_max == 0.0)
@@ -936,8 +1065,8 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
                 x_lo, x_hi = min(_gxs), max(_gxs)
             tf1 = ROOT.TF1(f"fitf_{uid}_{orig_i}", series.fit_function, x_lo, x_hi)
             tf1.SetLineColor(series.color_index)
-            tf1.SetLineStyle(2)
-            tf1.SetLineWidth(series.line_width + 1)
+            tf1.SetLineStyle(config.style.fit_line_style)
+            tf1.SetLineWidth(config.style.fit_line_width or series.line_width + 1)
             g.Fit(tf1, "QNR" if use_range else "QN")
             tf1.Draw("SAME")
             drawn.append(tf1)
@@ -949,16 +1078,14 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
 
     fit_eq_ndc = None
     if eq_lines:
-        pave = _build_fit_eq_pave(eq_lines, config.fit_eq_x, config.fit_eq_y)
+        pave = _build_fit_eq_pave(eq_lines, config.fit_eq_x, config.fit_eq_y, config.style)
         pave.Draw()
         drawn.append(pave)
         canvas.Update()
         fit_eq_ndc = (pave.GetX1NDC(), pave.GetY1NDC(), pave.GetX2NDC(), pave.GetY2NDC())
 
     if config.show_legend:
-        leg = _build_legend(graphs, mode="g", config=config)
-        leg.Draw()
-        drawn.append(leg)
+        _draw_legend(drawn, graphs, "g", config)
 
     _add_latex_overlay(drawn, config)
     canvas.Modified()
@@ -995,7 +1122,7 @@ def _draw_th2f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
         ymin, ymax = config.y_min, config.y_max
 
     if "COLZ" in config.th2f_draw_option or "CONT" in config.th2f_draw_option:
-        canvas.SetRightMargin(0.15)
+        canvas.SetRightMargin(max(0.15, config.style.right_margin))
 
     h2 = ROOT.TH2F(
         f"rph2f_{uid}",
@@ -1008,6 +1135,9 @@ def _draw_th2f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
         h2.Fill(x, y, z)
 
     h2.Draw(config.th2f_draw_option)
+    for axis, a in ((h2.GetXaxis(), config.style.axis_x), (h2.GetYaxis(), config.style.axis_y),
+                    (h2.GetZaxis(), config.style.axis_z)):
+        _apply_axis_style(axis, a, config.style.font)
     drawn.append(h2)
 
     _add_latex_overlay(drawn, config)
@@ -1017,9 +1147,23 @@ def _draw_th2f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
 
 
 def _render_to_canvas(config: PlotConfig, uid: str):
+    st = config.style
+    # The plot title pave is built from gStyle at draw time; reset it on every render.
+    h_align = _ALIGN_H.get(st.title_align, 2)
+    ROOT.gStyle.SetTitleFont(st.font, "")
+    ROOT.gStyle.SetTitleSize(st.title_size, "")
+    ROOT.gStyle.SetTitleAlign(h_align * 10 + 3)
+    ROOT.gStyle.SetTitleX({1: config.pad_left, 2: 0.5, 3: 1.0 - st.right_margin}[h_align])
+    ROOT.TGaxis.SetMaxDigits(st.max_digits)
+
     canvas = ROOT.TCanvas(f"rp_canvas_{uid}", "", CANVAS_WIDTH, CANVAS_HEIGHT)
     canvas.SetLeftMargin(config.pad_left)
     canvas.SetBottomMargin(config.pad_bottom)
+    canvas.SetRightMargin(st.right_margin)
+    canvas.SetTopMargin(st.top_margin)
+    canvas.SetTickx(1 if st.ticks_opposite else 0)
+    canvas.SetTicky(1 if st.ticks_opposite else 0)
+    canvas.SetFrameLineWidth(st.frame_line_width)
     if config.plot_type.startswith("TH1F"):
         drawn, warnings, fit_results, fit_eq_ndc = _draw_th1f(canvas, config, uid)
     elif config.plot_type.startswith("TGraph"):
@@ -1070,37 +1214,66 @@ def export_pdf(config: PlotConfig, output_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 def _macro_gstyle(L: list, config: "PlotConfig") -> None:
+    st = config.style
+    h_align = _ALIGN_H.get(st.title_align, 2)
+    title_x = {1: config.pad_left, 2: 0.5, 3: 1.0 - st.right_margin}[h_align]
+    tick = 1 if st.ticks_opposite else 0
     L += [
         "  gStyle->SetOptStat(0);",
         "  gStyle->SetOptTitle(1);",
-        '  gStyle->SetTitleFont(42, "");',
-        '  gStyle->SetTitleSize(0.052, "");',
-        '  gStyle->SetLabelFont(42, "xyz");',
-        '  gStyle->SetTitleFont(42, "xyz");',
-        '  gStyle->SetTitleSize(0.048, "xyz");',
-        '  gStyle->SetLabelSize(0.042, "xyz");',
-        "  gStyle->SetPadTickX(1);",
-        "  gStyle->SetPadTickY(1);",
+        f'  gStyle->SetTitleFont({st.font}, "");',
+        f'  gStyle->SetTitleSize({st.title_size:.4g}, "");',
+        f"  gStyle->SetTitleAlign({h_align * 10 + 3});",
+        f"  gStyle->SetTitleX({title_x:.4f});",
+        f"  gStyle->SetPadTickX({tick});",
+        f"  gStyle->SetPadTickY({tick});",
         f"  gStyle->SetPadLeftMargin({config.pad_left:.3f});",
         f"  gStyle->SetPadBottomMargin({config.pad_bottom:.3f});",
+        f"  gStyle->SetPadRightMargin({st.right_margin:.3f});",
+        f"  gStyle->SetPadTopMargin({st.top_margin:.3f});",
+        f"  gStyle->SetFrameLineWidth({st.frame_line_width});",
+        f"  TGaxis::SetMaxDigits({st.max_digits});",
         "",
     ]
 
 
-def _macro_legend(L: list, var_names: list, mode: str, legend_x: float = 0.65, legend_y: float = 0.92, legend_title: str = "") -> None:
-    n = len(var_names)
-    x1, y2 = legend_x, legend_y
-    x2 = min(1.0, x1 + 0.27)
-    y1 = max(0.0, y2 - n * 0.07)
-    L.append(f"  TLegend *leg = new TLegend({x1:.4f}, {y1:.4f}, {x2:.4f}, {y2:.4f});")
-    L.append("  leg->SetBorderSize(0); leg->SetFillStyle(0);")
-    L.append("  leg->SetTextFont(42); leg->SetTextSize(0.038);")
-    if legend_title.strip():
-        L.append(f'  leg->SetHeader("{_c_esc(legend_title)}", "C");')
+def _macro_axis(L: list, axis_expr: str, a: AxisStyle, font: int) -> None:
+    L += [
+        f"  {axis_expr}->SetTitleSize({a.title_size:.4g}); {axis_expr}->SetLabelSize({a.label_size:.4g});",
+        f"  {axis_expr}->SetLabelOffset({a.label_offset:.4g}); {axis_expr}->SetTickLength({a.tick_length:.4g});",
+        f"  {axis_expr}->SetNdivisions({a.ndivisions}); {axis_expr}->CenterTitle({str(a.center_title).lower()});",
+        f"  {axis_expr}->SetTitleFont({font}); {axis_expr}->SetLabelFont({font});",
+    ]
+
+
+def _macro_frame(L: list, var: str, border: int, fill: bool) -> None:
+    L.append(f"  {var}->SetBorderSize({1 if border > 0 else 0}); {var}->SetLineWidth({max(1, border)});")
+    L.append(f"  {var}->SetFillColor(kWhite); {var}->SetFillStyle({1001 if fill else 0});")
+
+
+def _macro_legend(L: list, var_names: list, mode: str, config: "PlotConfig") -> None:
+    st = config.style
+    x1, y1, x2, y2, entries_top = _legend_geometry(config, len(var_names))
+    L.append(f"  TLegend *leg = new TLegend({x1:.4f}, {y1:.4f}, {x2:.4f}, {entries_top:.4f});")
+    _macro_frame(L, "leg", st.legend_border, st.legend_fill)
+    L.append(f"  leg->SetTextFont({st.font}); leg->SetTextSize({st.legend_text_size:.4g});")
+    L.append(f"  leg->SetMargin({st.legend_symbol_width:.4g}); leg->SetNColumns({max(1, st.legend_columns)});")
     for vname, series in var_names:
         entry = "f" if (mode == "h" and series.fill_style > 0) else ("l" if mode == "h" else "lp")
         L.append(f'  leg->AddEntry({vname}, "{_c_esc(series.name)}", "{entry}");')
     L.append("  leg->Draw();")
+    if config.legend_title.strip():
+        h = _ALIGN_H.get(st.legend_header_align, 2)
+        hx = {1: x1 + 0.01, 2: (x1 + x2) / 2, 3: x2 - 0.01}[h]
+        hy = (y2 + entries_top + st.legend_header_gap) / 2
+        font = _BOLD_FONT.get(st.font, st.font) if st.legend_header_bold else st.font
+        L += [
+            f'  TLatex *leg_header = new TLatex({hx:.4f}, {hy:.4f}, "{_c_esc(config.legend_title)}");',
+            f"  leg_header->SetNDC(); leg_header->SetTextAlign({h * 10 + 2});",
+            f"  leg_header->SetTextFont({font}); "
+            f"leg_header->SetTextSize({st.legend_header_size or st.legend_text_size:.4g});",
+            "  leg_header->Draw();",
+        ]
 
 
 def _macro_th1f(L: list, config: PlotConfig) -> None:
@@ -1167,8 +1340,8 @@ def _macro_th1f(L: list, config: PlotConfig) -> None:
                 f'  TF1 *{fn} = new TF1("{fn}", "{_c_esc(series.fit_function)}",'
                 f" {f_lo:.6g}, {f_hi:.6g});",
                 f'  {fn}->SetLineColor(TColor::GetColor("{series.color_hex}"));',
-                f"  {fn}->SetLineStyle(2);",
-                f"  {fn}->SetLineWidth({series.line_width + 1});",
+                f"  {fn}->SetLineStyle({config.style.fit_line_style});",
+                f"  {fn}->SetLineWidth({config.style.fit_line_width or series.line_width + 1});",
                 f'  {vn}->Fit({fn}, "{opt}");',
                 f'  {fn}->Draw("SAME");',
             ]
@@ -1180,9 +1353,11 @@ def _macro_th1f(L: list, config: PlotConfig) -> None:
 
     L.append(f"  {var_names[0][0]}->GetXaxis()->SetTitleOffset({config.x_title_offset:.2f});")
     L.append(f"  {var_names[0][0]}->GetYaxis()->SetTitleOffset({config.y_title_offset:.2f});")
+    _macro_axis(L, f"{var_names[0][0]}->GetXaxis()", config.style.axis_x, config.style.font)
+    _macro_axis(L, f"{var_names[0][0]}->GetYaxis()", config.style.axis_y, config.style.font)
 
     if config.show_legend:
-        _macro_legend(L, var_names, "h", config.legend_x, config.legend_y, config.legend_title)
+        _macro_legend(L, var_names, "h", config)
 
 
 def _macro_tgraph(L: list, config: PlotConfig) -> None:
@@ -1239,6 +1414,8 @@ def _macro_tgraph(L: list, config: PlotConfig) -> None:
     L.append('  mg->Draw("A");')
     L.append(f"  mg->GetXaxis()->SetTitleOffset({config.x_title_offset:.2f});")
     L.append(f"  mg->GetYaxis()->SetTitleOffset({config.y_title_offset:.2f});")
+    _macro_axis(L, "mg->GetXaxis()", config.style.axis_x, config.style.font)
+    _macro_axis(L, "mg->GetYaxis()", config.style.axis_y, config.style.font)
     if not (config.x_min == config.x_max == 0.0):
         L.append(f"  mg->GetXaxis()->SetLimits({config.x_min:.6g}, {config.x_max:.6g});")
     if not (config.y_min == config.y_max == 0.0):
@@ -1252,15 +1429,15 @@ def _macro_tgraph(L: list, config: PlotConfig) -> None:
             f'  TF1 *{fn} = new TF1("{fn}", "{_c_esc(series.fit_function)}",'
             f" {f_lo:.6g}, {f_hi:.6g});",
             f'  {fn}->SetLineColor(TColor::GetColor("{series.color_hex}"));',
-            f"  {fn}->SetLineStyle(2);",
-            f"  {fn}->SetLineWidth({series.line_width + 1});",
+            f"  {fn}->SetLineStyle({config.style.fit_line_style});",
+            f"  {fn}->SetLineWidth({config.style.fit_line_width or series.line_width + 1});",
             f'  {vn}->Fit({fn}, "{opt}");',
             f'  {fn}->Draw("SAME");',
             "",
         ]
 
     if config.show_legend:
-        _macro_legend(L, var_names, "g", config.legend_x, config.legend_y, config.legend_title)
+        _macro_legend(L, var_names, "g", config)
 
 
 def _macro_th2f(L: list, config: PlotConfig) -> None:
@@ -1297,7 +1474,7 @@ def _macro_th2f(L: list, config: PlotConfig) -> None:
                  f"{_c_esc(config.y_title)};{_c_esc(config.z_title)}")
 
     if "COLZ" in config.th2f_draw_option or "CONT" in config.th2f_draw_option:
-        L.append("  c->SetRightMargin(0.15);")
+        L.append(f"  c->SetRightMargin({max(0.15, config.style.right_margin):.3f});")
     L += [
         f"  const int N = {n};",
         f"  Double_t x_[] = {{{xs_s}}};",
@@ -1309,8 +1486,10 @@ def _macro_th2f(L: list, config: PlotConfig) -> None:
         "  h2->SetDirectory(0);",
         "  for (int j = 0; j < N; j++) h2->Fill(x_[j], y_[j], w_[j]);",
         f'  h2->Draw("{config.th2f_draw_option}");',
-        "",
     ]
+    for ax, a in (("X", config.style.axis_x), ("Y", config.style.axis_y), ("Z", config.style.axis_z)):
+        _macro_axis(L, f"h2->Get{ax}axis()", a, config.style.font)
+    L.append("")
 
 
 def export_macro(config: PlotConfig, output_path: str) -> None:
@@ -1347,13 +1526,13 @@ def export_macro(config: PlotConfig, output_path: str) -> None:
         L.append("  c->SetGridy();")
 
     if config.latex_text.strip():
-        lx, ly = config.latex_x, config.latex_y
+        st = config.style
+        lx1, ly1, lx2, ly2, margin = _latex_box_geometry(config)
+        L += ["", f'  TPaveText *pave = new TPaveText({lx1:.4f}, {ly1:.4f}, {lx2:.4f}, {ly2:.4f}, "NDC");']
+        _macro_frame(L, "pave", st.latex_border, st.latex_fill)
         L += [
-            "",
-            f'  TPaveText *pave = new TPaveText({lx:.4f}, {ly:.4f},'
-            f" {lx + 0.50:.4f}, {ly + 0.065:.4f}, \"NDC\");",
-            "  pave->SetFillStyle(0); pave->SetBorderSize(0);",
-            "  pave->SetTextAlign(12); pave->SetTextFont(42); pave->SetTextSize(0.040);",
+            f"  pave->SetTextAlign(12); pave->SetTextFont({st.font}); pave->SetTextSize({st.latex_text_size:.4g});",
+            f"  pave->SetMargin({margin:.4f});",
             f'  pave->AddText("{_c_esc(config.latex_text)}");',
             "  pave->Draw();",
         ]
@@ -2332,6 +2511,7 @@ class PlotSettingsPanel(QScrollArea):
     """Scrollable left panel with all plot configuration widgets."""
 
     config_changed = pyqtSignal()
+    style_replaced = pyqtSignal()   # style set from outside the Style dialog (undo, load)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -2345,6 +2525,7 @@ class PlotSettingsPanel(QScrollArea):
         self._legend_y: float = 0.92
         self._fit_eq_x: float = 0.65
         self._fit_eq_y: float = 0.75
+        self._style = StyleOptions()
 
         inner = QWidget()
         self._main_layout = QVBoxLayout(inner)
@@ -2740,6 +2921,7 @@ class PlotSettingsPanel(QScrollArea):
             self._legend_y = config.legend_y
             self._fit_eq_x = config.fit_eq_x
             self._fit_eq_y = config.fit_eq_y
+            self._style = copy.deepcopy(config.style)
             self.pad_left_spin.setValue(config.pad_left)
             self.pad_bottom_spin.setValue(config.pad_bottom)
             self.x_title_offset_spin.setValue(config.x_title_offset)
@@ -2775,6 +2957,14 @@ class PlotSettingsPanel(QScrollArea):
             self._reindex_series()
         finally:
             self.blockSignals(False)
+        self.style_replaced.emit()
+        self.config_changed.emit()
+
+    def style(self) -> StyleOptions:
+        return copy.deepcopy(self._style)
+
+    def set_style(self, style: StyleOptions) -> None:
+        self._style = copy.deepcopy(style)
         self.config_changed.emit()
 
     def get_config(self) -> PlotConfig:
@@ -2803,6 +2993,7 @@ class PlotSettingsPanel(QScrollArea):
             legend_y=self._legend_y,
             fit_eq_x=self._fit_eq_x,
             fit_eq_y=self._fit_eq_y,
+            style=copy.deepcopy(self._style),
             pad_left=self.pad_left_spin.value(),
             pad_bottom=self.pad_bottom_spin.value(),
             x_title_offset=self.x_title_offset_spin.value(),
@@ -2821,6 +3012,242 @@ class PlotSettingsPanel(QScrollArea):
 
     def minimumSizeHint(self) -> QSize:
         return QSize(250, super().minimumSizeHint().height())
+
+
+# ---------------------------------------------------------------------------
+# GUI: StyleDialog
+# ---------------------------------------------------------------------------
+
+_ALIGN_CHOICES = [("Left", "left"), ("Center", "center"), ("Right", "right")]
+_SIZE = ("float", 0.0, 0.2, 0.002, 3)
+
+# (attribute, label, kind spec, special-value text shown at the minimum)
+_STYLE_TABS = [
+    ("General", [
+        ("Canvas", [
+            ("font", "Font", ("choice", [("Helvetica", 42), ("Times", 132), ("Courier", 82)]), None),
+            ("right_margin", "Right margin", ("float", 0.0, 0.5, 0.01, 3), None),
+            ("top_margin", "Top margin", ("float", 0.0, 0.5, 0.01, 3), None),
+            ("frame_line_width", "Frame line width", ("int", 1, 10), None),
+            ("ticks_opposite", "Ticks on top/right axes", ("bool",), None),
+            ("max_digits", "Max axis label digits", ("int", 1, 10), None),
+        ]),
+        ("Plot title", [
+            ("title_size", "Text size", _SIZE, None),
+            ("title_align", "Alignment", ("choice", _ALIGN_CHOICES), None),
+        ]),
+    ]),
+    ("Legend", [
+        ("Box", [
+            ("legend_text_size", "Text size", _SIZE, None),
+            ("legend_width", "Width", ("float", 0.05, 1.0, 0.01, 3), None),
+            ("legend_row_height", "Row height", ("float", 0.01, 0.3, 0.005, 3), None),
+            ("legend_symbol_width", "Symbol column width", ("float", 0.0, 0.9, 0.05, 2), None),
+            ("legend_columns", "Columns", ("int", 1, 6), None),
+            ("legend_border", "Frame line width", ("int", 0, 10), "None"),
+            ("legend_fill", "White background", ("bool",), None),
+        ]),
+        ("Title (header)", [
+            ("legend_header_size", "Text size", _SIZE, "Same as entries"),
+            ("legend_header_bold", "Bold", ("bool",), None),
+            ("legend_header_align", "Alignment", ("choice", _ALIGN_CHOICES), None),
+            ("legend_header_gap", "Gap above entries", ("float", -0.05, 0.2, 0.005, 3), None),
+        ]),
+    ]),
+    ("Text boxes", [
+        ("Fit equation box", [
+            ("fit_eq_text_size", "Text size", _SIZE, None),
+            ("fit_eq_border", "Frame line width", ("int", 0, 10), "None"),
+            ("fit_eq_fill", "White background", ("bool",), None),
+        ]),
+        ("LaTeX text box", [
+            ("latex_text_size", "Text size", _SIZE, None),
+            ("latex_border", "Frame line width", ("int", 0, 10), "None"),
+            ("latex_fill", "White background", ("bool",), None),
+        ]),
+    ]),
+    ("Fit", [
+        ("Fit curves", [
+            ("fit_line_style", "Line style", ("choice", [("Solid", 1), ("Dashed", 2), ("Dotted", 3),
+                                                       ("Dash-dot", 4), ("Long dash", 9)]), None),
+            ("fit_line_width", "Line width", ("int", 0, 10), "Auto (series + 1)"),
+        ]),
+    ]),
+]
+
+_AXIS_FIELDS = [
+    ("title_size", "Title size", _SIZE),
+    ("label_size", "Label size", _SIZE),
+    ("label_offset", "Label offset", ("float", -0.1, 0.2, 0.002, 3)),
+    ("tick_length", "Tick length", ("float", -0.2, 0.2, 0.005, 3)),
+    ("ndivisions", "Divisions", ("int", 1, 99999)),
+    ("center_title", "Center title", ("bool",)),
+]
+
+
+def _make_style_widget(spec, special: Optional[str]) -> QWidget:
+    kind = spec[0]
+    if kind == "float":
+        w = QDoubleSpinBox()
+        w.setRange(spec[1], spec[2])
+        w.setSingleStep(spec[3])
+        w.setDecimals(spec[4])
+    elif kind == "int":
+        w = QSpinBox()
+        w.setRange(spec[1], spec[2])
+    elif kind == "bool":
+        w = QCheckBox()
+    else:
+        w = QComboBox()
+        for label, value in spec[1]:
+            w.addItem(label, value)
+    if special and kind in ("float", "int"):
+        w.setSpecialValueText(special)
+    return w
+
+
+def _widget_value(w: QWidget):
+    if isinstance(w, QCheckBox):
+        return w.isChecked()
+    if isinstance(w, QComboBox):
+        return w.currentData()
+    return w.value()
+
+
+def _set_widget_value(w: QWidget, value) -> None:
+    if isinstance(w, QCheckBox):
+        w.setChecked(bool(value))
+    elif isinstance(w, QComboBox):
+        idx = w.findData(value)
+        w.setCurrentIndex(idx if idx >= 0 else 0)
+    else:
+        w.setValue(value)
+
+
+def _connect_widget(w: QWidget, slot) -> None:
+    if isinstance(w, QCheckBox):
+        w.toggled.connect(slot)
+    elif isinstance(w, QComboBox):
+        w.currentIndexChanged.connect(slot)
+    else:
+        w.valueChanged.connect(slot)
+
+
+class StyleDialog(QDialog):
+    """Non-modal editor for StyleOptions; emits changed() on every edit."""
+
+    changed = pyqtSignal(object)   # StyleOptions
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Plot Style")
+        self.setModal(False)
+        self.resize(540, 480)
+        self._widgets: dict = {}        # attr -> widget
+        self._axis_widgets: dict = {}   # (axis_attr, field) -> widget
+
+        layout = QVBoxLayout(self)
+        self._tabs = QTabWidget()
+        layout.addWidget(self._tabs)
+
+        for tab_name, groups in _STYLE_TABS:
+            page = QWidget()
+            page_layout = QVBoxLayout(page)
+            for group_name, fields in groups:
+                box = QGroupBox(group_name)
+                form = QFormLayout(box)
+                for attr, label, spec, special in fields:
+                    w = _make_style_widget(spec, special)
+                    _connect_widget(w, self._emit)
+                    self._widgets[attr] = w
+                    form.addRow(label, w)
+                page_layout.addWidget(box)
+                if tab_name == "Text boxes" and group_name == "Fit equation box":
+                    self._fit_eq_box = box
+            page_layout.addStretch()
+            self._tabs.addTab(page, tab_name)
+            if tab_name == "General":
+                self._tabs.addTab(self._build_axes_page(), "Axes")
+
+        buttons = QHBoxLayout()
+        reset_btn = QPushButton("Reset to defaults")
+        reset_btn.clicked.connect(self._reset)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.close)
+        buttons.addWidget(reset_btn)
+        buttons.addStretch()
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+    def _build_axes_page(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        grid = QGridLayout()
+        self._axis_headers = {}
+        for col, (axis_attr, title) in enumerate((("axis_x", "X"), ("axis_y", "Y"), ("axis_z", "Z")), start=1):
+            hdr = QLabel(f"<b>{title}</b>")
+            hdr.setAlignment(Qt.AlignCenter)
+            grid.addWidget(hdr, 0, col)
+            self._axis_headers[axis_attr] = hdr
+        for row, (field_name, label, spec) in enumerate(_AXIS_FIELDS, start=1):
+            grid.addWidget(QLabel(label), row, 0)
+            for col, axis_attr in enumerate(("axis_x", "axis_y", "axis_z"), start=1):
+                w = _make_style_widget(spec, None)
+                _connect_widget(w, self._emit)
+                self._axis_widgets[(axis_attr, field_name)] = w
+                grid.addWidget(w, row, col, alignment=Qt.AlignCenter if spec[0] == "bool" else Qt.Alignment())
+        outer.addLayout(grid)
+        note = QLabel("Axis title offsets are in the main panel.")
+        note.setStyleSheet("color: #888; font-size: 11px;")
+        outer.addWidget(note)
+        outer.addStretch()
+        return page
+
+    def _all_widgets(self):
+        return list(self._widgets.values()) + list(self._axis_widgets.values())
+
+    def set_options(self, opts: StyleOptions) -> None:
+        for w in self._all_widgets():
+            w.blockSignals(True)
+        try:
+            for attr, w in self._widgets.items():
+                _set_widget_value(w, getattr(opts, attr))
+            for (axis_attr, field_name), w in self._axis_widgets.items():
+                _set_widget_value(w, getattr(getattr(opts, axis_attr), field_name))
+        finally:
+            for w in self._all_widgets():
+                w.blockSignals(False)
+
+    def get_options(self) -> StyleOptions:
+        opts = StyleOptions()
+        for attr, w in self._widgets.items():
+            setattr(opts, attr, _widget_value(w))
+        for (axis_attr, field_name), w in self._axis_widgets.items():
+            setattr(getattr(opts, axis_attr), field_name, _widget_value(w))
+        return opts
+
+    def set_plot_type(self, plot_type: str) -> None:
+        is_2d = plot_type.startswith("TH2F")
+        for name in ("Legend", "Fit"):
+            self._tabs.setTabEnabled(self._tab_index(name), not is_2d)
+        self._fit_eq_box.setEnabled(not is_2d)
+        self._axis_headers["axis_z"].setEnabled(is_2d)
+        for (axis_attr, _f), w in self._axis_widgets.items():
+            if axis_attr == "axis_z":
+                w.setEnabled(is_2d)
+
+    def _tab_index(self, name: str) -> int:
+        for i in range(self._tabs.count()):
+            if self._tabs.tabText(i) == name:
+                return i
+        return -1
+
+    def _emit(self, *_args) -> None:
+        self.changed.emit(self.get_options())
+
+    def _reset(self) -> None:
+        self.set_options(StyleOptions())
+        self._emit()
 
 
 # ---------------------------------------------------------------------------
@@ -2869,6 +3296,12 @@ class PlotTab(QWidget):
         self.update_btn.setToolTip("Re-render the plot (Ctrl+Return)")
         self.update_btn.clicked.connect(self._do_render)
 
+        self.style_btn = QPushButton("Style…")
+        self.style_btn.setFixedHeight(28)
+        self.style_btn.setToolTip("Edit fonts, sizes, frames and other internal object attributes")
+        self.style_btn.clicked.connect(self._open_style_dialog)
+        self._style_dialog: Optional[StyleDialog] = None
+
         self.export_btn = QPushButton("Export PDF…")
         self.export_btn.setFixedHeight(28)
         self.export_btn.clicked.connect(self._export_pdf)
@@ -2907,6 +3340,7 @@ class PlotTab(QWidget):
         self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
         toolbar.addWidget(self.update_btn)
+        toolbar.addWidget(self.style_btn)
         toolbar.addWidget(self.export_btn)
         toolbar.addWidget(self.export_png_btn)
         toolbar.addWidget(self.export_c_btn)
@@ -2928,6 +3362,7 @@ class PlotTab(QWidget):
 
         self.settings = PlotSettingsPanel()
         self.settings.config_changed.connect(self._on_config_changed)
+        self.settings.style_replaced.connect(self._sync_style_dialog)
         splitter.addWidget(self.settings)
 
         self.preview = ScalableImageLabel()
@@ -2946,6 +3381,27 @@ class PlotTab(QWidget):
         if not self._applying_history:
             self._undo_debounce.start()
             self._redo_stack.clear()
+        if self._style_dialog is not None:
+            self._style_dialog.set_plot_type(self.settings.plot_type_combo.currentText())
+
+    def _open_style_dialog(self) -> None:
+        if self._style_dialog is None:
+            self._style_dialog = StyleDialog(self)
+            self._style_dialog.changed.connect(self.settings.set_style)
+        tabs = self.parentWidget()
+        while tabs is not None and not isinstance(tabs, QTabWidget):
+            tabs = tabs.parentWidget()
+        name = tabs.tabText(tabs.indexOf(self)) if tabs is not None else ""
+        self._style_dialog.setWindowTitle(f"Plot Style — {name}" if name else "Plot Style")
+        self._sync_style_dialog()
+        self._style_dialog.set_plot_type(self.settings.plot_type_combo.currentText())
+        self._style_dialog.show()
+        self._style_dialog.raise_()
+        self._style_dialog.activateWindow()
+
+    def _sync_style_dialog(self) -> None:
+        if self._style_dialog is not None:
+            self._style_dialog.set_options(self.settings.style())
 
     def _set_status(self, msg: str, level: str = "ok") -> None:
         _colors = {"ok": "#888", "warn": "#cc8800", "error": "#cc3333"}
@@ -2996,9 +3452,9 @@ class PlotTab(QWidget):
                 raise PlotError("ROOT generated an unreadable image.")
             self.preview.set_plot_pixmap(pm)
             if config.show_legend:
-                n = sum(1 for s in config.series if s.raw_text.strip())
-                lx, ly = config.legend_x, config.legend_y
-                self.preview.set_legend_ndc(lx, max(0.0, ly - n * 0.07), min(1.0, lx + 0.27), ly)
+                n = sum(1 for s in config.series if s.raw_text.strip() or s.use_csv or s.use_root)
+                x1, y1, x2, y2, _top = _legend_geometry(config, n)
+                self.preview.set_legend_ndc(x1, y1, x2, y2)
             else:
                 self.preview.set_legend_ndc(0, 0, 0, 0)
             if fit_eq_ndc:
@@ -3034,7 +3490,7 @@ class PlotTab(QWidget):
 
     def _on_legend_moved(self, lx: float, ly: float) -> None:
         config = self.settings.get_config()
-        config.legend_x = max(0.0, min(0.73, lx))
+        config.legend_x = max(0.0, min(1.0 - config.style.legend_width, lx))
         config.legend_y = max(0.07, min(1.0, ly))
         self.settings.apply_config(config)
         self._do_render()
