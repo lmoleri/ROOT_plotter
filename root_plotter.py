@@ -482,10 +482,11 @@ _FIT_EQ_TEXT_SIZE = 0.035
 
 
 def _build_fit_eq_pave(eq_lines: list, x1: float, y2: float):
-    """Create a TPaveText with one equation per line, sized to fit its contents."""
+    """Create a TPaveText with one equation per (name, eq, color) entry, sized to fit."""
     import ctypes
     multi = len(eq_lines) > 1
-    texts = [f"{name}:  {eq}" if multi else eq for name, eq in eq_lines]
+    texts = [f"{name}:  {eq}" if multi else eq for name, eq, _c in eq_lines]
+    colors = [c for _n, _e, c in eq_lines]
 
     max_w, line_h = 0.0, 0.0
     for t in texts:
@@ -512,8 +513,8 @@ def _build_fit_eq_pave(eq_lines: list, x1: float, y2: float):
     pave.SetTextFont(42)
     pave.SetTextSize(_FIT_EQ_TEXT_SIZE)
     pave.SetMargin(0.03)
-    for t in texts:
-        pave.AddText(t)
+    for t, color in zip(texts, colors):
+        pave.AddText(t).SetTextColor(color)
     return pave
 
 
@@ -816,7 +817,7 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
             drawn.append(tf1)
             fit_results[orig_i] = _format_fit_result(tf1)
             if series.fit_show_eq:
-                eq_lines.append((series.name, _format_fit_equation(tf1, series.fit_function)))
+                eq_lines.append((series.name, _format_fit_equation(tf1, series.fit_function), series.color_index))
         except Exception as exc:
             warnings.append(f"'{series.name}' fit failed: {exc}")
 
@@ -942,7 +943,7 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
             drawn.append(tf1)
             fit_results[orig_i] = _format_fit_result(tf1)
             if series.fit_show_eq:
-                eq_lines.append((series.name, _format_fit_equation(tf1, series.fit_function)))
+                eq_lines.append((series.name, _format_fit_equation(tf1, series.fit_function), series.color_index))
         except Exception as exc:
             warnings.append(f"'{series.name}' fit failed: {exc}")
 
