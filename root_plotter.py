@@ -431,28 +431,43 @@ def _format_fit_result(tf1) -> str:
 
 
 def _format_fit_equation(tf1, formula: str) -> str:
-    """Return a compact ROOT-LaTeX equation string for a fitted TF1."""
+    """Return a mathematical expression string with fitted parameter values substituted."""
     import re
     p = [tf1.GetParameter(i) for i in range(tf1.GetNpar())]
     f = formula.strip().lower()
+
+    def _s(v):
+        """Format value; include explicit '+' sign for use after a term."""
+        return f"{v:.4g}"
+
+    def _signed(v):
+        """Return '+val' or '-|val|' for appending after a previous term."""
+        return f"+{v:.4g}" if v >= 0 else f"{v:.4g}"
+
     if f == "gaus" and len(p) >= 3:
-        return f"gaus: N={p[0]:.4g}, #mu={p[1]:.4g}, #sigma={p[2]:.4g}"
+        return (f"{_s(p[0])} exp(-0.5((x{_signed(-p[1])})/"
+                f"{_s(p[2])})^{{2}})")
     if f == "expo" and len(p) >= 2:
-        return f"expo: const={p[0]:.4g}, slope={p[1]:.4g}"
+        return f"exp({_s(p[0])}{_signed(p[1])} x)"
     if f == "landau" and len(p) >= 2:
-        return f"landau: MPV={p[0]:.4g}, #sigma={p[1]:.4g}"
-    if re.fullmatch(r"pol\d", f):
-        parts = ", ".join(f"p{i}={v:.4g}" for i, v in enumerate(p))
-        return f"{f}: {parts}"
+        return f"Landau(x; MPV={_s(p[0])}, #sigma={_s(p[1])})"
+    if f == "pol0" and len(p) >= 1:
+        return _s(p[0])
+    if f == "pol1" and len(p) >= 2:
+        return f"{_s(p[0])}{_signed(p[1])} x"
+    if f == "pol2" and len(p) >= 3:
+        return f"{_s(p[0])}{_signed(p[1])} x{_signed(p[2])} x^{{2}}"
+    if f == "pol3" and len(p) >= 4:
+        return f"{_s(p[0])}{_signed(p[1])} x{_signed(p[2])} x^{{2}}{_signed(p[3])} x^{{3}}"
     # Custom formula: substitute [n] with fitted value
     def _sub(m):
         idx = int(m.group(1))
-        return f"{p[idx]:.4g}" if idx < len(p) else m.group(0)
+        return _s(p[idx]) if idx < len(p) else m.group(0)
     return re.sub(r"\[(\d+)\]", _sub, formula)
 
 
 def _build_fit_eq_pave(eq_lines: list, x1: float, y1: float, x2: float, y2: float):
-    """Create a ROOT TPaveText with one line per (series_name, equation) tuple."""
+    """Create a ROOT TPaveText showing fit equations (one line per series)."""
     pave = ROOT.TPaveText(x1, y1, x2, y2, "NDC")
     pave.SetFillColor(ROOT.kWhite)
     pave.SetFillStyle(1001)
@@ -460,8 +475,9 @@ def _build_fit_eq_pave(eq_lines: list, x1: float, y1: float, x2: float, y2: floa
     pave.SetTextAlign(12)
     pave.SetTextFont(42)
     pave.SetTextSize(0.030)
+    multi = len(eq_lines) > 1
     for name, eq in eq_lines:
-        pave.AddText(f"{name}: {eq}")
+        pave.AddText(f"{name}: {eq}" if multi else eq)
     return pave
 
 
