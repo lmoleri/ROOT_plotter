@@ -159,7 +159,8 @@ class PlotConfig:
     log_z: bool = False
     grid_x: bool = False
     grid_y: bool = False
-    show_legend: bool = True
+    show_legend:   bool  = True
+    legend_title:  str   = ""
     legend_x: float = 0.65   # NDC x1 (left edge)
     legend_y: float = 0.92   # NDC y2 (top edge)
     pad_left:       float = 0.13
@@ -636,6 +637,8 @@ def _build_legend(items: list, mode: str, config: "PlotConfig") -> ROOT.TLegend:
     leg.SetTextFont(42)
     leg.SetTextSize(0.038)
     leg.SetMargin(0.2)          # fixed marker-column fraction — prevents width growth
+    if config.legend_title.strip():
+        leg.SetHeader(config.legend_title, "C")
     for obj, series in items:
         if mode == "h":
             entry_style = "f" if series.fill_style > 0 else "l"
@@ -1013,7 +1016,7 @@ def _macro_gstyle(L: list, config: "PlotConfig") -> None:
     ]
 
 
-def _macro_legend(L: list, var_names: list, mode: str, legend_x: float = 0.65, legend_y: float = 0.92) -> None:
+def _macro_legend(L: list, var_names: list, mode: str, legend_x: float = 0.65, legend_y: float = 0.92, legend_title: str = "") -> None:
     n = len(var_names)
     x1, y2 = legend_x, legend_y
     x2 = min(1.0, x1 + 0.27)
@@ -1021,6 +1024,8 @@ def _macro_legend(L: list, var_names: list, mode: str, legend_x: float = 0.65, l
     L.append(f"  TLegend *leg = new TLegend({x1:.4f}, {y1:.4f}, {x2:.4f}, {y2:.4f});")
     L.append("  leg->SetBorderSize(0); leg->SetFillStyle(0);")
     L.append("  leg->SetTextFont(42); leg->SetTextSize(0.038);")
+    if legend_title.strip():
+        L.append(f'  leg->SetHeader("{_c_esc(legend_title)}", "C");')
     for vname, series in var_names:
         entry = "f" if (mode == "h" and series.fill_style > 0) else ("l" if mode == "h" else "lp")
         L.append(f'  leg->AddEntry({vname}, "{_c_esc(series.name)}", "{entry}");')
@@ -1106,7 +1111,7 @@ def _macro_th1f(L: list, config: PlotConfig) -> None:
     L.append(f"  {var_names[0][0]}->GetYaxis()->SetTitleOffset({config.y_title_offset:.2f});")
 
     if config.show_legend:
-        _macro_legend(L, var_names, "h", config.legend_x, config.legend_y)
+        _macro_legend(L, var_names, "h", config.legend_x, config.legend_y, config.legend_title)
 
 
 def _macro_tgraph(L: list, config: PlotConfig) -> None:
@@ -1184,7 +1189,7 @@ def _macro_tgraph(L: list, config: PlotConfig) -> None:
         ]
 
     if config.show_legend:
-        _macro_legend(L, var_names, "g", config.legend_x, config.legend_y)
+        _macro_legend(L, var_names, "g", config.legend_x, config.legend_y, config.legend_title)
 
 
 def _macro_th2f(L: list, config: PlotConfig) -> None:
@@ -1550,6 +1555,9 @@ def load_macro(path: str) -> Tuple[PlotConfig, List[str]]:
             config.show_legend = True
             config.legend_x = float(p.GetX1NDC())
             config.legend_y = float(p.GetY2NDC())
+            hdr = p.GetHeader()
+            if hdr:
+                config.legend_title = str(hdr)
         elif cn == "TPaveText" and p.GetName() != "title":
             ll = p.GetListOfLines()
             if ll and ll.GetSize() > 0:
@@ -2517,6 +2525,15 @@ class PlotSettingsPanel(QScrollArea):
         row2.addStretch()
         lay.addLayout(row2)
 
+        row_ltitle = QHBoxLayout()
+        self._legend_title_label = QLabel("Legend title:")
+        self.legend_title_edit = QLineEdit()
+        self.legend_title_edit.setPlaceholderText("optional header")
+        self.legend_title_edit.textChanged.connect(self.config_changed)
+        row_ltitle.addWidget(self._legend_title_label)
+        row_ltitle.addWidget(self.legend_title_edit, 1)
+        lay.addLayout(row_ltitle)
+
         self._main_layout.addWidget(grp)
 
     def _build_axis_style_section(self) -> None:
@@ -2611,6 +2628,8 @@ class PlotSettingsPanel(QScrollArea):
         # TH2F only makes sense with a single series
         self._add_series_btn.setEnabled(not is_th2f)
         self.legend_cb.setVisible(not is_th2f)
+        self._legend_title_label.setVisible(not is_th2f)
+        self.legend_title_edit.setVisible(not is_th2f)
         # Binning group only meaningful for histograms
         self._binning_grp.setVisible(not is_graph)
 
@@ -2741,6 +2760,7 @@ class PlotSettingsPanel(QScrollArea):
             self.gridx_cb.setChecked(config.grid_x)
             self.gridy_cb.setChecked(config.grid_y)
             self.legend_cb.setChecked(config.show_legend)
+            self.legend_title_edit.setText(config.legend_title)
             self._legend_x = config.legend_x
             self._legend_y = config.legend_y
             self.pad_left_spin.setValue(config.pad_left)
@@ -2801,6 +2821,7 @@ class PlotSettingsPanel(QScrollArea):
             grid_x=self.gridx_cb.isChecked(),
             grid_y=self.gridy_cb.isChecked(),
             show_legend=self.legend_cb.isChecked(),
+            legend_title=self.legend_title_edit.text(),
             legend_x=self._legend_x,
             legend_y=self._legend_y,
             pad_left=self.pad_left_spin.value(),
