@@ -22,7 +22,7 @@ ROOT.gROOT.SetBatch(True)
 ROOT.gROOT.ProcessLine("gErrorIgnoreLevel = kWarning;")
 
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QKeySequence, QPainter, QPen, QPixmap
+from PyQt5.QtGui import QColor, QCursor, QKeySequence, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -867,6 +867,16 @@ def _add_latex_overlay(drawn: list, config: PlotConfig) -> None:
     drawn.append(pave)
 
 
+def _th1f_x_range(config: PlotConfig, value_lists: list) -> Tuple[float, float]:
+    """Common x range for all histograms: the user's range, or one that covers every series."""
+    if not (config.x_min == config.x_max == 0.0):
+        return config.x_min, config.x_max
+    vmin = min(v for values in value_lists for v, _ in values)
+    vmax = max(v for values in value_lists for v, _ in values)
+    margin = (vmax - vmin) * 0.05 if vmax > vmin else 1.0
+    return vmin - margin, vmax + margin
+
+
 def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list, List[str], dict]:
     drawn: list = []
     hists: list = []
@@ -874,6 +884,7 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
     warnings: List[str] = []
     fit_results: dict = {}
 
+    valid: list = []
     for i, series in enumerate(config.series):
         try:
             values = _get_1d_data(series)
@@ -883,17 +894,13 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
         if not values:
             warnings.append(f"'{series.name}': no data")
             continue
+        valid.append((i, series, values))
 
-        auto_range = (config.x_min == config.x_max == 0.0)
-        if auto_range:
-            vmin = min(v for v, _ in values)
-            vmax = max(v for v, _ in values)
-            margin = (vmax - vmin) * 0.05 if vmax > vmin else 1.0
-            vmin -= margin
-            vmax += margin
-        else:
-            vmin, vmax = config.x_min, config.x_max
+    if not valid:
+        raise PlotError("No valid data to plot.")
+    vmin, vmax = _th1f_x_range(config, [values for _, _, values in valid])
 
+    for i, series, values in valid:
         h = ROOT.TH1F(f"rph1f_{uid}_{i}", "", config.n_bins_x, vmin, vmax)
         h.SetDirectory(0)
         for v, w in values:
@@ -1323,19 +1330,13 @@ def _macro_th1f(L: list, config: PlotConfig) -> None:
         L.append("  // No valid series data")
         return
 
-    auto_x = (config.x_min == config.x_max == 0.0)
     nbins = config.n_bins_x
     title_str = f"{_c_esc(config.title)};{_c_esc(config.x_title)};{_c_esc(config.y_title)}"
+    # Same binning as _draw_th1f, so the macro's fits match the app's.
+    xmin, xmax = _th1f_x_range(config, [values for _, _, values in valid])
 
     var_names = []
     for i, series, values in valid:
-        # Same per-series binning as _draw_th1f, so the macro's fits match the app's.
-        if auto_x:
-            vmin = min(v for v, _ in values); vmax = max(v for v, _ in values)
-            margin = (vmax - vmin) * 0.05 if vmax > vmin else 1.0
-            xmin, xmax = vmin - margin, vmax + margin
-        else:
-            xmin, xmax = config.x_min, config.x_max
         n = len(values)
         vals_s = ", ".join(f"{v:.6g}" for v, _ in values)
         wgts_s = ", ".join(f"{w:.6g}" for _, w in values)
@@ -2993,10 +2994,23 @@ class PlotSettingsPanel(QScrollArea):
         j = i + delta
         if not (0 <= j < len(self._series_widgets)):
             return
+        btn = sw.move_up_btn if delta < 0 else sw.move_down_btn
+        old_pos = btn.mapToGlobal(btn.rect().center())
         self._series_widgets[i], self._series_widgets[j] = self._series_widgets[j], self._series_widgets[i]
         self._series_layout.removeWidget(sw)
         self._series_layout.insertWidget(j, sw)
         self._reindex_series()
+        # Keep the clicked button under the cursor so repeated clicks keep moving the
+        # same series (otherwise the swapped neighbour's button lands under the mouse).
+        self._series_layout.activate()
+        new_pos = btn.mapToGlobal(btn.rect().center())
+        dy = new_pos.y() - old_pos.y()
+        bar = self.verticalScrollBar()
+        before = bar.value()
+        bar.setValue(before + dy)
+        rest = dy - (bar.value() - before)
+        if rest and btn.isEnabled():
+            QCursor.setPos(old_pos.x(), old_pos.y() + rest)
         self.config_changed.emit()
 
     def _add_series(self) -> None:
@@ -3079,6 +3093,16 @@ class PlotSettingsPanel(QScrollArea):
     def _duplicate_series(self, source_sw: "SeriesWidget") -> None:
         source_data = source_sw.get_series_data()
         dup = SeriesData(**{**asdict(source_data), "name": source_data.name + " (copy)"})
+        # Give the copy the first palette colour no series uses yet, so it doesn't hide
+        # exactly behind the original.
+        used = {sw._color_hex.lower() for sw in self._series_widgets}
+        for _, cidx, chex in ROOT_COLORS:
+            if chex.lower() not in used:
+                dup.color_hex, dup.color_index = chex, cidx
+                break
+        else:
+            _, cidx, chex = ROOT_COLORS[len(self._series_widgets) % len(ROOT_COLORS)]
+            dup.color_hex, dup.color_index = chex, cidx
         idx = len(self._series_widgets)
         sw = SeriesWidget(idx, self._plot_type, self)
         self._wire_series_widget(sw)
