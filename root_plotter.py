@@ -877,6 +877,36 @@ def _th1f_x_range(config: PlotConfig, value_lists: list) -> Tuple[float, float]:
     return vmin - margin, vmax + margin
 
 
+def _th1f_y_range(config: PlotConfig, hists: list) -> Tuple[float, float, List[str]]:
+    """y range for the histogram frame, shared by the app and the .C export.
+
+    A log axis cannot start at 0, so on log Y the automatic minimum is half the
+    smallest non-empty bin and the top gets a decade of headroom for legend/fit box.
+    """
+    warnings: List[str] = []
+    auto_y = (config.y_min == config.y_max == 0.0)
+    global_max = max(h.GetMaximum() for h in hists)
+    if not config.log_y:
+        if auto_y:
+            return 0.0, global_max * 1.20, warnings
+        return config.y_min, config.y_max, warnings
+
+    positive = [h.GetBinContent(b) for h in hists for b in range(1, h.GetNbinsX() + 1)
+                if h.GetBinContent(b) > 0]
+    if positive:
+        log_min, log_max = 0.5 * min(positive), 10.0 * global_max
+    else:
+        log_min, log_max = 0.1, 10.0
+        warnings.append("no positive bins for log Y")
+    if auto_y:
+        return log_min, log_max, warnings
+    y_min, y_max = config.y_min, config.y_max
+    if y_min <= 0:
+        y_min = log_min
+        warnings.append("y min ≤ 0 ignored on log Y")
+    return y_min, y_max, warnings
+
+
 def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list, List[str], dict]:
     drawn: list = []
     hists: list = []
@@ -920,10 +950,8 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
     if not hists:
         raise PlotError("No valid data to plot.")
 
-    global_max = max(h.GetMaximum() for h, _ in hists)
-    auto_y = (config.y_min == config.y_max == 0.0)
-    y_min = 0.0 if auto_y else config.y_min
-    y_max = global_max * 1.20 if auto_y else config.y_max
+    y_min, y_max, y_warnings = _th1f_y_range(config, [h for h, _ in hists])
+    warnings.extend(y_warnings)
 
     h0, s0 = hists[0]
     h0.SetTitle(f"{config.title};{config.x_title};{config.y_title}")
@@ -1381,7 +1409,21 @@ def _macro_th1f(L: list, config: PlotConfig) -> None:
         L.append("")
         var_names.append((vn, series))
 
-    if not (config.y_min == config.y_max == 0.0):
+    if config.log_y:
+        # Bin contents decide the log range: build the same histograms here so the
+        # macro gets exactly the app's numbers.
+        tmp = []
+        for k, (i, series, values) in enumerate(valid):
+            h = ROOT.TH1F(f"rp_macro_ytmp_{k}", "", nbins, xmin, xmax)
+            h.SetDirectory(0)
+            for v, w in values:
+                h.Fill(v, w)
+            if config.rebin_x > 1:
+                h.Rebin(config.rebin_x)
+            tmp.append(h)
+        y_lo, y_hi, _w = _th1f_y_range(config, tmp)
+        L.append(f"  {var_names[0][0]}->GetYaxis()->SetRangeUser({y_lo:.6g}, {y_hi:.6g});")
+    elif not (config.y_min == config.y_max == 0.0):
         L.append(f"  {var_names[0][0]}->GetYaxis()->SetRangeUser({config.y_min:.6g}, {config.y_max:.6g});")
     else:
         top = f"{var_names[0][0]}->GetMaximum()"
