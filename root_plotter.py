@@ -1910,13 +1910,16 @@ def load_macro(path: str) -> Tuple[PlotConfig, List[str]]:
 class ScalableImageLabel(QLabel):
     """QLabel that scales its pixmap to fill available space.
 
-    Two draggable overlays:
-    - Legend: registered via set_legend_ndc(); legend_moved emitted on release.
-    - Fit equation box: registered via set_fit_eq_ndc(); fit_eq_moved emitted on release.
+    The legend and fit-equation box can be dragged (legend_moved / fit_eq_moved).
+    A click without dragging emits element_clicked with the element under the cursor:
+    legend, fit_eq, latex, axis_x, axis_y, axis_z, title or frame.
     """
 
-    legend_moved  = pyqtSignal(float, float)   # (legend_x, legend_y) NDC
-    fit_eq_moved  = pyqtSignal(float, float)   # (fit_eq_x, fit_eq_y) NDC
+    legend_moved    = pyqtSignal(float, float)   # (legend_x, legend_y) NDC
+    fit_eq_moved    = pyqtSignal(float, float)   # (fit_eq_x, fit_eq_y) NDC
+    element_clicked = pyqtSignal(str)
+
+    _CLICK_SLOP = 4   # pixels a press may move and still count as a click
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1941,6 +1944,10 @@ class ScalableImageLabel(QLabel):
         self._feq_drag_offset_ndc: Optional[tuple] = None
         self._feq_drag_current_ndc: Optional[tuple] = None
 
+        self._latex_ndc: Optional[QRectF] = None
+        self._frame_ndc: Optional[QRectF] = None
+        self._press_pos: Optional[QPointF] = None
+
     def _show_placeholder(self) -> None:
         self.setText("No plot yet.\nConfigure settings and click Update Plot.")
         self.setStyleSheet(
@@ -1956,8 +1963,19 @@ class ScalableImageLabel(QLabel):
         self._source_pixmap = None
         self._legend_ndc = None
         self._fit_eq_ndc = None
+        self._latex_ndc = None
+        self._frame_ndc = None
         self.setPixmap(QPixmap())
+        self.setToolTip("")
         self._show_placeholder()
+
+    def set_element_rects(self, latex: Optional[tuple], frame: Optional[tuple]) -> None:
+        """Register the LaTeX box and plot frame as (x1, y1, x2, y2) NDC, or None."""
+        def _rect(r):
+            return QRectF(r[0], r[1], r[2] - r[0], r[3] - r[1]) if r else None
+        self._latex_ndc = _rect(latex)
+        self._frame_ndc = _rect(frame)
+        self.setToolTip("Click a plot element to edit its style; drag the legend or fit box to move it")
 
     def set_legend_ndc(self, x1: float, y1: float, x2: float, y2: float) -> None:
         """Register the current legend bounding box in NDC (y=0 bottom)."""
@@ -2038,11 +2056,36 @@ class ScalableImageLabel(QLabel):
             return False
         return self._fit_eq_ndc.contains(QPointF(nx, ny))
 
+    def _element_at(self, pt: QPointF) -> Optional[str]:
+        """Name of the plot element under a widget point (overlays first, then frame regions)."""
+        nx, ny = self._widget_to_ndc(pt)
+        if nx is None or not (0.0 <= nx <= 1.0 and 0.0 <= ny <= 1.0):
+            return None
+        p = QPointF(nx, ny)
+        if self._fit_eq_ndc is not None and self._fit_eq_ndc.contains(p):
+            return "fit_eq"
+        if self._legend_ndc is not None and self._legend_ndc.contains(p):
+            return "legend"
+        if self._latex_ndc is not None and self._latex_ndc.contains(p):
+            return "latex"
+        f = self._frame_ndc
+        if f is None:
+            return None
+        left, bottom, right, top = f.x(), f.y(), f.x() + f.width(), f.y() + f.height()
+        if ny > top:
+            return "title"
+        if left <= nx <= right:
+            return "frame" if ny >= bottom else "axis_x"
+        if bottom <= ny <= top:
+            return "axis_y" if nx < left else "axis_z"
+        return None
+
     # --- mouse events -------------------------------------------------------
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
             pt = QPointF(event.pos())
+            self._press_pos = pt
             if self._over_fit_eq(pt):
                 nx, ny = self._widget_to_ndc(pt)
                 self._feq_drag_active = True
@@ -2080,33 +2123,46 @@ class ScalableImageLabel(QLabel):
                 self.update()
             event.accept()
         else:
-            if self._over_fit_eq(pt) or self._over_legend(pt):
+            element = self._element_at(pt)
+            if element in ("fit_eq", "legend"):
                 self.setCursor(Qt.SizeAllCursor)
+            elif element is not None:
+                self.setCursor(Qt.PointingHandCursor)
             else:
                 self.setCursor(Qt.ArrowCursor)
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
-        if self._feq_drag_active and event.button() == Qt.LeftButton:
-            if self._feq_drag_current_ndc:
+        if event.button() != Qt.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        pt = QPointF(event.pos())
+        press = self._press_pos
+        self._press_pos = None
+        is_click = press is not None and (pt - press).manhattanLength() <= self._CLICK_SLOP
+        clicked = self._element_at(press) if is_click else None
+
+        if self._feq_drag_active:
+            if not is_click and self._feq_drag_current_ndc:
                 self.fit_eq_moved.emit(*self._feq_drag_current_ndc)
             self._feq_drag_active = False
             self._feq_drag_offset_ndc = None
             self._feq_drag_current_ndc = None
-            self.update()
-            event.accept()
-        elif self._drag_active and event.button() == Qt.LeftButton:
-            if self._drag_current_ndc:
+        elif self._drag_active:
+            if not is_click and self._drag_current_ndc:
                 self.legend_moved.emit(*self._drag_current_ndc)
             self._drag_active = False
             self._drag_start_widget = None
             self._drag_current_ndc = None
             self._drag_ndc_anchor = None
             self._drag_offset_ndc = None
-            self.update()
-            event.accept()
-        else:
+        elif clicked is None:
             super().mouseReleaseEvent(event)
+            return
+        self.update()
+        event.accept()
+        if clicked is not None:
+            self.element_clicked.emit(clicked)
 
     # --- paint overlay during drag ------------------------------------------
 
@@ -3296,6 +3352,11 @@ class StyleDialog(QDialog):
             if axis_attr == "axis_z":
                 w.setEnabled(is_2d)
 
+    def show_section(self, name: str) -> None:
+        idx = self._tab_index(name)
+        if idx >= 0 and self._tabs.isTabEnabled(idx):
+            self._tabs.setCurrentIndex(idx)
+
     def _tab_index(self, name: str) -> int:
         for i in range(self._tabs.count()):
             if self._tabs.tabText(i) == name:
@@ -3360,7 +3421,7 @@ class PlotTab(QWidget):
         self.style_btn = QPushButton("Style…")
         self.style_btn.setFixedHeight(28)
         self.style_btn.setToolTip("Edit fonts, sizes, frames and other internal object attributes")
-        self.style_btn.clicked.connect(self._open_style_dialog)
+        self.style_btn.clicked.connect(lambda: self._open_style_dialog())
         self._style_dialog: Optional[StyleDialog] = None
 
         self.export_btn = QPushButton("Export PDF…")
@@ -3429,6 +3490,7 @@ class PlotTab(QWidget):
         self.preview = ScalableImageLabel()
         self.preview.legend_moved.connect(self._on_legend_moved)
         self.preview.fit_eq_moved.connect(self._on_fit_eq_moved)
+        self.preview.element_clicked.connect(self._on_element_clicked)
         splitter.addWidget(self.preview)
 
         splitter.setSizes([370, 900])
@@ -3445,7 +3507,16 @@ class PlotTab(QWidget):
         if self._style_dialog is not None:
             self._style_dialog.set_plot_type(self.settings.plot_type_combo.currentText())
 
-    def _open_style_dialog(self) -> None:
+    _ELEMENT_SECTIONS = {
+        "legend": "Legend", "fit_eq": "Text boxes", "latex": "Text boxes",
+        "axis_x": "Axes", "axis_y": "Axes", "axis_z": "Axes",
+        "title": "General", "frame": "General",
+    }
+
+    def _on_element_clicked(self, element: str) -> None:
+        self._open_style_dialog(self._ELEMENT_SECTIONS.get(element))
+
+    def _open_style_dialog(self, section: Optional[str] = None) -> None:
         if self._style_dialog is None:
             self._style_dialog = StyleDialog(self)
             self._style_dialog.changed.connect(self.settings.set_style)
@@ -3456,6 +3527,8 @@ class PlotTab(QWidget):
         self._style_dialog.setWindowTitle(f"Plot Style — {name}" if name else "Plot Style")
         self._sync_style_dialog()
         self._style_dialog.set_plot_type(self.settings.plot_type_combo.currentText())
+        if section:
+            self._style_dialog.show_section(section)
         self._style_dialog.show()
         self._style_dialog.raise_()
         self._style_dialog.activateWindow()
@@ -3529,6 +3602,14 @@ class PlotTab(QWidget):
                 self.preview.set_fit_eq_ndc(*fit_eq_ndc)
             else:
                 self.preview.set_fit_eq_ndc(0, 0, 0, 0)
+            st = config.style
+            right = st.right_margin
+            if config.plot_type.startswith("TH2F") and (
+                    "COLZ" in config.th2f_draw_option or "CONT" in config.th2f_draw_option):
+                right = max(0.15, right)
+            frame = (config.pad_left, config.pad_bottom, 1.0 - right, 1.0 - st.top_margin)
+            latex = _latex_box_geometry(config)[:4] if config.latex_text.strip() else None
+            self.preview.set_element_rects(latex, frame)
             for fit_i, fit_text in fit_results.items():
                 sws = self.settings._series_widgets
                 if fit_i < len(sws):
