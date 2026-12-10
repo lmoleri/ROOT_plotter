@@ -3280,6 +3280,7 @@ class PlotTab(QWidget):
         self._undo_debounce.timeout.connect(self._save_undo_point)
 
         self._build_ui()
+        self._last_snapshot: PlotConfig = copy.deepcopy(self.settings.get_config())
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -3413,29 +3414,36 @@ class PlotTab(QWidget):
         self.status_label.setToolTip(msg)
 
     def _save_undo_point(self) -> None:
-        self._undo_stack.append(copy.deepcopy(self.settings.get_config()))
+        """Record the state *before* the latest burst of edits."""
+        current = copy.deepcopy(self.settings.get_config())
+        if current == self._last_snapshot:
+            return
+        self._undo_stack.append(self._last_snapshot)
         if len(self._undo_stack) > 50:
             self._undo_stack.pop(0)
+        self._last_snapshot = current
+
+    def _restore(self, config: PlotConfig) -> None:
+        self._applying_history = True
+        self.settings.apply_config(config)
+        self._applying_history = False
+        self._last_snapshot = copy.deepcopy(config)
 
     def undo(self) -> None:
+        if self._undo_debounce.isActive():
+            self._undo_debounce.stop()
+            self._save_undo_point()
         if not self._undo_stack:
             return
-        self._undo_debounce.stop()
-        current = copy.deepcopy(self.settings.get_config())
-        self._redo_stack.append(current)
-        self._applying_history = True
-        self.settings.apply_config(self._undo_stack.pop())
-        self._applying_history = False
+        self._redo_stack.append(copy.deepcopy(self.settings.get_config()))
+        self._restore(self._undo_stack.pop())
 
     def redo(self) -> None:
         if not self._redo_stack:
             return
         self._undo_debounce.stop()
-        current = copy.deepcopy(self.settings.get_config())
-        self._undo_stack.append(current)
-        self._applying_history = True
-        self.settings.apply_config(self._redo_stack.pop())
-        self._applying_history = False
+        self._undo_stack.append(copy.deepcopy(self.settings.get_config()))
+        self._restore(self._redo_stack.pop())
 
     def _do_render(self) -> None:
         self._debounce.stop()
