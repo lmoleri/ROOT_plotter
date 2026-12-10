@@ -430,54 +430,90 @@ def _format_fit_result(tf1) -> str:
     return "\n".join(lines)
 
 
+def _latex_num(v: float) -> str:
+    """Format a number for TLatex, rendering exponents as #times10^{n}."""
+    s = f"{v:.4g}"
+    if "e" in s:
+        mant, exp = s.split("e")
+        return f"{mant}#times10^{{{int(exp)}}}"
+    return s
+
+
+def _latex_term(v: float, suffix: str = "") -> str:
+    """Return ' + |v|suffix' or ' - |v|suffix' for appending after a previous term."""
+    sign = "-" if v < 0 else "+"
+    return f" {sign} {_latex_num(abs(v))}{suffix}"
+
+
 def _format_fit_equation(tf1, formula: str) -> str:
-    """Return a mathematical expression string with fitted parameter values substituted."""
-    import re
+    """Return a TLatex string for the fitted function, with parameter values substituted."""
     p = [tf1.GetParameter(i) for i in range(tf1.GetNpar())]
-    f = formula.strip().lower()
-
-    def _s(v):
-        """Format value; include explicit '+' sign for use after a term."""
-        return f"{v:.4g}"
-
-    def _signed(v):
-        """Return '+val' or '-|val|' for appending after a previous term."""
-        return f"+{v:.4g}" if v >= 0 else f"{v:.4g}"
+    f = formula.strip().lower().replace(" ", "")
+    n = _latex_num
 
     if f == "gaus" and len(p) >= 3:
-        return (f"{_s(p[0])} exp(-0.5((x{_signed(-p[1])})/"
-                f"{_s(p[2])})^{{2}})")
+        return (f"f(x) = {n(p[0])} #upoint exp#(){{-#frac{{(x{_latex_term(-p[1])})^{{2}}}}"
+                f"{{2 #upoint {n(abs(p[2]))}^{{2}}}}}}")
     if f == "expo" and len(p) >= 2:
-        return f"exp({_s(p[0])}{_signed(p[1])} x)"
-    if f == "landau" and len(p) >= 2:
-        return f"Landau(x; MPV={_s(p[0])}, #sigma={_s(p[1])})"
-    if f == "pol0" and len(p) >= 1:
-        return _s(p[0])
-    if f == "pol1" and len(p) >= 2:
-        return f"{_s(p[0])}{_signed(p[1])} x"
-    if f == "pol2" and len(p) >= 3:
-        return f"{_s(p[0])}{_signed(p[1])} x{_signed(p[2])} x^{{2}}"
-    if f == "pol3" and len(p) >= 4:
-        return f"{_s(p[0])}{_signed(p[1])} x{_signed(p[2])} x^{{2}}{_signed(p[3])} x^{{3}}"
-    # Custom formula: substitute [n] with fitted value
-    def _sub(m):
-        idx = int(m.group(1))
-        return _s(p[idx]) if idx < len(p) else m.group(0)
-    return re.sub(r"\[(\d+)\]", _sub, formula)
+        return f"f(x) = e^{{{n(p[0])}{_latex_term(p[1], 'x')}}}"
+    if f == "landau" and len(p) >= 3:
+        return f"f(x) = {n(p[0])} #upoint Landau(x; #mu = {n(p[1])}, #sigma = {n(p[2])})"
+    m = re.fullmatch(r"pol(\d)", f)
+    if m and len(p) >= int(m.group(1)) + 1:
+        eq = n(p[0])
+        for i in range(1, len(p)):
+            eq += _latex_term(p[i], "x" if i == 1 else f"x^{{{i}}}")
+        return f"f(x) = {eq}"
+
+    def _sub(mm):
+        idx = int(mm.group(1))
+        if idx >= len(p):
+            return mm.group(0)
+        return f"({n(p[idx])})" if p[idx] < 0 else n(p[idx])
+    expr = re.sub(r"\[(\d+)\]", _sub, formula.strip())
+    expr = re.sub(r"\+\s*\(-([^()]+)\)", r"-\1", expr)
+    expr = re.sub(r"-\s*\(-([^()]+)\)", r"+\1", expr)
+    expr = re.sub(r"(?<=[\w).])\s*([+-])\s*(?=[\w(.#])", r" \1 ", expr)
+    expr = re.sub(r"\s*\*\s*", " #upoint ", expr)
+    return f"f(x) = {expr}"
 
 
-def _build_fit_eq_pave(eq_lines: list, x1: float, y1: float, x2: float, y2: float):
-    """Create a ROOT TPaveText showing fit equations (one line per series)."""
+_FIT_EQ_TEXT_SIZE = 0.035
+
+
+def _build_fit_eq_pave(eq_lines: list, x1: float, y2: float):
+    """Create a TPaveText with one equation per line, sized to fit its contents."""
+    import ctypes
+    multi = len(eq_lines) > 1
+    texts = [f"{name}:  {eq}" if multi else eq for name, eq in eq_lines]
+
+    max_w, line_h = 0.0, 0.0
+    for t in texts:
+        lat = ROOT.TLatex(0, 0, t)
+        lat.SetTextFont(42)
+        lat.SetTextSize(_FIT_EQ_TEXT_SIZE)
+        w, h = ctypes.c_uint(0), ctypes.c_uint(0)
+        try:
+            lat.GetBoundingBox(w, h)
+            max_w = max(max_w, w.value / CANVAS_WIDTH)
+            line_h = max(line_h, h.value / CANVAS_HEIGHT)
+        except Exception:
+            max_w = max(max_w, 0.55 * _FIT_EQ_TEXT_SIZE * len(t))
+            line_h = max(line_h, 1.6 * _FIT_EQ_TEXT_SIZE)
+    line_h = max(line_h, _FIT_EQ_TEXT_SIZE)
+
+    x2 = min(0.99, x1 + max_w + 0.04)
+    y1 = max(0.01, y2 - len(texts) * line_h * 1.5 - 0.015)
     pave = ROOT.TPaveText(x1, y1, x2, y2, "NDC")
     pave.SetFillColor(ROOT.kWhite)
     pave.SetFillStyle(1001)
     pave.SetBorderSize(1)
-    pave.SetTextAlign(12)
+    pave.SetTextAlign(12 if multi else 22)
     pave.SetTextFont(42)
-    pave.SetTextSize(0.030)
-    multi = len(eq_lines) > 1
-    for name, eq in eq_lines:
-        pave.AddText(f"{name}: {eq}" if multi else eq)
+    pave.SetTextSize(_FIT_EQ_TEXT_SIZE)
+    pave.SetMargin(0.03)
+    for t in texts:
+        pave.AddText(t)
     return pave
 
 
@@ -786,11 +822,7 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
 
     fit_eq_ndc = None
     if eq_lines:
-        h_box = 0.038 * (len(eq_lines) + 0.3)
-        ex1, ey2 = config.fit_eq_x, config.fit_eq_y
-        ey1 = max(0.0, ey2 - h_box)
-        ex2 = min(1.0, ex1 + 0.33)
-        pave = _build_fit_eq_pave(eq_lines, ex1, ey1, ex2, ey2)
+        pave = _build_fit_eq_pave(eq_lines, config.fit_eq_x, config.fit_eq_y)
         pave.Draw()
         drawn.append(pave)
         canvas.Update()
@@ -916,11 +948,7 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
 
     fit_eq_ndc = None
     if eq_lines:
-        h_box = 0.038 * (len(eq_lines) + 0.3)
-        ex1, ey2 = config.fit_eq_x, config.fit_eq_y
-        ey1 = max(0.0, ey2 - h_box)
-        ex2 = min(1.0, ex1 + 0.33)
-        pave = _build_fit_eq_pave(eq_lines, ex1, ey1, ex2, ey2)
+        pave = _build_fit_eq_pave(eq_lines, config.fit_eq_x, config.fit_eq_y)
         pave.Draw()
         drawn.append(pave)
         canvas.Update()
