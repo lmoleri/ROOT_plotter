@@ -541,7 +541,6 @@ def _build_fit_eq_pave(eq_lines: list, x1: float, y2: float, style: StyleOptions
     size = style.fit_eq_text_size
     multi = len(eq_lines) > 1
     texts = [f"{name}:  {eq}" if multi else eq for name, eq, _c in eq_lines]
-    colors = [c for _n, _e, c in eq_lines]
 
     max_w, line_h = 0.0, 0.0
     for t in texts:
@@ -566,8 +565,11 @@ def _build_fit_eq_pave(eq_lines: list, x1: float, y2: float, style: StyleOptions
     pave.SetTextFont(style.font)
     pave.SetTextSize(size)
     pave.SetMargin(0.03)
-    for t, color in zip(texts, colors):
-        pave.AddText(t).SetTextColor(color)
+    pave.SetName("fit_eq")
+    for t, (name, _eq, color) in zip(texts, eq_lines):
+        line = pave.AddText(t)
+        line.SetTextColor(color)
+        line.SetName(name)   # lets load_macro tell which series show their equation
     return pave
 
 
@@ -804,6 +806,7 @@ def _draw_legend(drawn: list, items: list, mode: str, config: "PlotConfig") -> N
         hx = {1: x1 + 0.01, 2: (x1 + x2) / 2, 3: x2 - 0.01}[h]
         hy = (y2 + entries_top + st.legend_header_gap) / 2
         lat = ROOT.TLatex(hx, hy, config.legend_title)
+        lat.SetName("legend_header")
         lat.SetNDC()
         lat.SetTextAlign(h * 10 + 2)
         lat.SetTextFont(_BOLD_FONT.get(st.font, st.font) if st.legend_header_bold else st.font)
@@ -941,7 +944,7 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
             tf1.SetLineColor(series.color_index)
             tf1.SetLineStyle(config.style.fit_line_style)
             tf1.SetLineWidth(config.style.fit_line_width or series.line_width + 1)
-            h.Fit(tf1, "QNR" if use_range else "QN")
+            h.Fit(tf1, "Q0R")
             tf1.Draw("SAME")
             drawn.append(tf1)
             fit_results[orig_i] = _format_fit_result(tf1)
@@ -1067,7 +1070,7 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
             tf1.SetLineColor(series.color_index)
             tf1.SetLineStyle(config.style.fit_line_style)
             tf1.SetLineWidth(config.style.fit_line_width or series.line_width + 1)
-            g.Fit(tf1, "QNR" if use_range else "QN")
+            g.Fit(tf1, "Q0R")
             tf1.Draw("SAME")
             drawn.append(tf1)
             fit_results[orig_i] = _format_fit_result(tf1)
@@ -1251,6 +1254,36 @@ def _macro_frame(L: list, var: str, border: int, fill: bool) -> None:
     L.append(f"  {var}->SetFillColor(kWhite); {var}->SetFillStyle({1001 if fill else 0});")
 
 
+def _macro_fit_eq_box(L: list, config: "PlotConfig") -> None:
+    """Emit the fit-equation box exactly as the app draws it (text comes from the same fit)."""
+    if config.plot_type.startswith("TH2F"):
+        return
+    if not any(s.fit_enabled and s.fit_show_eq for s in config.series):
+        return
+    _canvas, drawn, _w, _f, _ndc = _render_to_canvas(config, uuid.uuid4().hex[:8])
+    pave = next((o for o in drawn if o.ClassName() == "TPaveText" and o.GetName() == "fit_eq"), None)
+    if pave is None:
+        return
+    st = config.style
+    L += [
+        "",
+        "  // Fit equations",
+        f"  TPaveText *fit_eq = new TPaveText({pave.GetX1NDC():.4f}, {pave.GetY1NDC():.4f},"
+        f' {pave.GetX2NDC():.4f}, {pave.GetY2NDC():.4f}, "NDC");',
+        '  fit_eq->SetName("fit_eq");',
+    ]
+    _macro_frame(L, "fit_eq", st.fit_eq_border, st.fit_eq_fill)
+    L.append(f"  fit_eq->SetTextAlign({pave.GetTextAlign()}); fit_eq->SetTextFont({st.font});"
+             f" fit_eq->SetTextSize({st.fit_eq_text_size:.4g}); fit_eq->SetMargin(0.03);")
+    lines = pave.GetListOfLines()
+    for j in range(lines.GetSize()):
+        t = lines.At(j)
+        L.append(f'  {{ TText *t = fit_eq->AddText("{_c_esc(t.GetTitle())}");'
+                 f' t->SetTextColor(TColor::GetColor("{_color_to_hex(t.GetTextColor())}"));'
+                 f' t->SetName("{_c_esc(t.GetName())}"); }}')
+    L.append("  fit_eq->Draw();")
+
+
 def _macro_legend(L: list, var_names: list, mode: str, config: "PlotConfig") -> None:
     st = config.style
     x1, y1, x2, y2, entries_top = _legend_geometry(config, len(var_names))
@@ -1272,7 +1305,7 @@ def _macro_legend(L: list, var_names: list, mode: str, config: "PlotConfig") -> 
             f"  leg_header->SetNDC(); leg_header->SetTextAlign({h * 10 + 2});",
             f"  leg_header->SetTextFont({font}); "
             f"leg_header->SetTextSize({st.legend_header_size or st.legend_text_size:.4g});",
-            "  leg_header->Draw();",
+            '  leg_header->SetName("legend_header"); leg_header->Draw();',
         ]
 
 
@@ -1291,19 +1324,18 @@ def _macro_th1f(L: list, config: PlotConfig) -> None:
         return
 
     auto_x = (config.x_min == config.x_max == 0.0)
-    if auto_x:
-        all_vs = [v for _, _, vals in valid for v, _ in vals]
-        vmin = min(all_vs); vmax = max(all_vs)
-        margin = (vmax - vmin) * 0.05 if vmax > vmin else 1.0
-        xmin, xmax = vmin - margin, vmax + margin
-    else:
-        xmin, xmax = config.x_min, config.x_max
-
     nbins = config.n_bins_x
     title_str = f"{_c_esc(config.title)};{_c_esc(config.x_title)};{_c_esc(config.y_title)}"
 
     var_names = []
     for i, series, values in valid:
+        # Same per-series binning as _draw_th1f, so the macro's fits match the app's.
+        if auto_x:
+            vmin = min(v for v, _ in values); vmax = max(v for v, _ in values)
+            margin = (vmax - vmin) * 0.05 if vmax > vmin else 1.0
+            xmin, xmax = vmin - margin, vmax + margin
+        else:
+            xmin, xmax = config.x_min, config.x_max
         n = len(values)
         vals_s = ", ".join(f"{v:.6g}" for v, _ in values)
         wgts_s = ", ".join(f"{w:.6g}" for _, w in values)
@@ -1333,7 +1365,7 @@ def _macro_th1f(L: list, config: PlotConfig) -> None:
             use_range = (series.fit_x_min != series.fit_x_max)
             f_lo = series.fit_x_min if use_range else xmin
             f_hi = series.fit_x_max if use_range else xmax
-            opt = "QNR" if use_range else "QN"
+            opt = "Q0R"
             fn = f"f_{i}"
             L += [
                 f"  // Fit: {series.name}",
@@ -1350,6 +1382,11 @@ def _macro_th1f(L: list, config: PlotConfig) -> None:
 
     if not (config.y_min == config.y_max == 0.0):
         L.append(f"  {var_names[0][0]}->GetYaxis()->SetRangeUser({config.y_min:.6g}, {config.y_max:.6g});")
+    else:
+        top = f"{var_names[0][0]}->GetMaximum()"
+        for vn, _s in var_names[1:]:
+            top = f"TMath::Max({top}, {vn}->GetMaximum())"
+        L.append(f"  {var_names[0][0]}->GetYaxis()->SetRangeUser(0, 1.2 * {top});")
 
     L.append(f"  {var_names[0][0]}->GetXaxis()->SetTitleOffset({config.x_title_offset:.2f});")
     L.append(f"  {var_names[0][0]}->GetYaxis()->SetTitleOffset({config.y_title_offset:.2f});")
@@ -1423,7 +1460,7 @@ def _macro_tgraph(L: list, config: PlotConfig) -> None:
 
     for vn, series, f_lo, f_hi, use_range in fit_specs:
         fn = f"f_{vn}"
-        opt = "QNR" if use_range else "QN"
+        opt = "Q0R"
         L += [
             f"  // Fit: {series.name}",
             f'  TF1 *{fn} = new TF1("{fn}", "{_c_esc(series.fit_function)}",'
@@ -1537,6 +1574,8 @@ def export_macro(config: PlotConfig, output_path: str) -> None:
             "  pave->Draw();",
         ]
 
+    _macro_fit_eq_box(L, config)
+
     L += ["", "  c->Modified(); c->Update();", "}"]
 
     with open(output_path, "w", encoding="utf-8") as f:
@@ -1612,10 +1651,19 @@ def _introspect_th1f(prims: list, config: PlotConfig, warnings: list) -> None:
                 if f and "TF1" in (f.ClassName() or ""):
                     sd.fit_enabled  = True
                     sd.fit_function = f.GetTitle()
-                    sd.fit_x_min    = float(f.GetXmin())
-                    sd.fit_x_max    = float(f.GetXmax())
+                    sd.fit_x_min, sd.fit_x_max = _fit_range_or_auto(
+                        f, h.GetXaxis().GetXmin(), h.GetXaxis().GetXmax())
                     break
         config.series.append(sd)
+
+
+def _fit_range_or_auto(f, auto_lo: float, auto_hi: float) -> Tuple[float, float]:
+    """Return the TF1 range, or (0, 0) when it equals the automatic full range."""
+    lo, hi = float(f.GetXmin()), float(f.GetXmax())
+    tol = 1e-6 * max(1.0, abs(auto_hi - auto_lo))
+    if abs(lo - auto_lo) <= tol and abs(hi - auto_hi) <= tol:
+        return 0.0, 0.0
+    return lo, hi
 
 
 def _introspect_tgraph(prims: list, config: PlotConfig, warnings: list) -> None:
@@ -1679,8 +1727,8 @@ def _introspect_tgraph(prims: list, config: PlotConfig, warnings: list) -> None:
                 if f and "TF1" in (f.ClassName() or ""):
                     sd.fit_enabled  = True
                     sd.fit_function = f.GetTitle()
-                    sd.fit_x_min    = float(f.GetXmin())
-                    sd.fit_x_max    = float(f.GetXmax())
+                    xs = [g.GetX()[k] for k in range(n)]
+                    sd.fit_x_min, sd.fit_x_max = _fit_range_or_auto(f, min(xs), max(xs)) if xs else (0.0, 0.0)
                     break
         config.series.append(sd)
 
@@ -1795,6 +1843,7 @@ def load_macro(path: str) -> Tuple[PlotConfig, List[str]]:
 
     pl = canvas.GetListOfPrimitives()
     prims = [pl.At(i) for i in range(pl.GetSize())]
+    fit_eq_names: set = set()
 
     # Legend and LaTeX overlay
     for p in prims:
@@ -1808,6 +1857,13 @@ def load_macro(path: str) -> Tuple[PlotConfig, List[str]]:
             hdr = p.GetHeader()
             if hdr:
                 config.legend_title = str(hdr)
+        elif cn == "TLatex" and p.GetName() == "legend_header":
+            config.legend_title = str(p.GetTitle())
+        elif cn == "TPaveText" and p.GetName() == "fit_eq":
+            config.fit_eq_x = float(p.GetX1NDC())
+            config.fit_eq_y = float(p.GetY2NDC())
+            ll = p.GetListOfLines()
+            fit_eq_names = {str(ll.At(j).GetName()) for j in range(ll.GetSize())} if ll else set()
         elif cn == "TPaveText" and p.GetName() != "title":
             ll = p.GetListOfLines()
             if ll and ll.GetSize() > 0:
@@ -1839,6 +1895,10 @@ def load_macro(path: str) -> Tuple[PlotConfig, List[str]]:
 
     if not config.series:
         raise PlotError("No recognizable plot objects (TH1, TGraph, TH2) found in macro canvas.")
+
+    for s in config.series:
+        if s.fit_enabled and s.name in fit_eq_names:
+            s.fit_show_eq = True
 
     return config, warnings_list
 
