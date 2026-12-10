@@ -855,8 +855,11 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
             continue
         try:
             use_range = (series.fit_x_min != series.fit_x_max)
-            x_lo = series.fit_x_min if use_range else g.GetXmin()
-            x_hi = series.fit_x_max if use_range else g.GetXmax()
+            if use_range:
+                x_lo, x_hi = series.fit_x_min, series.fit_x_max
+            else:
+                _gxs = [g.GetPointX(j) for j in range(g.GetN())]
+                x_lo, x_hi = min(_gxs), max(_gxs)
             tf1 = ROOT.TF1(f"fitf_{uid}_{orig_i}", series.fit_function, x_lo, x_hi)
             tf1.SetLineColor(series.color_index)
             tf1.SetLineStyle(2)
