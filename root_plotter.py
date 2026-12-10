@@ -131,6 +131,7 @@ class SeriesData:
     fit_function: str   = "gaus"
     fit_x_min:    float = 0.0
     fit_x_max:    float = 0.0
+    fit_show_eq:  bool  = False
     root_path:      str  = ""
     root_object:    str  = ""
     root_x_branch:  str  = ""
@@ -426,6 +427,25 @@ def _format_fit_result(tf1) -> str:
     return "\n".join(lines)
 
 
+def _make_fit_eq_pave(tf1, x1: float, y1: float, x2: float, y2: float, color: int):
+    """Create a ROOT TPaveText showing chi2/ndf and all fit parameters."""
+    pave = ROOT.TPaveText(x1, y1, x2, y2, "NDC")
+    pave.SetFillColor(color)
+    pave.SetFillStyle(3001)
+    pave.SetBorderSize(1)
+    pave.SetTextAlign(12)
+    pave.SetTextFont(42)
+    pave.SetTextSize(0.028)
+    chi2, ndf = tf1.GetChisquare(), tf1.GetNDF()
+    pave.AddText(f"#chi^{{2}}/ndf = {chi2:.3g}/{ndf}")
+    for i in range(tf1.GetNpar()):
+        name = tf1.GetParName(i)
+        val  = tf1.GetParameter(i)
+        err  = tf1.GetParError(i)
+        pave.AddText(f"  {name} = {val:.4g} #pm {err:.4g}")
+    return pave
+
+
 def _color_to_hex(color_index: int) -> str:
     """Convert a ROOT color index to '#rrggbb'."""
     tc = ROOT.gROOT.GetColor(int(color_index))
@@ -706,6 +726,7 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
         h.Draw(f"{s.draw_style} SAME")
         drawn.append(h)
 
+    eq_slot = 0
     for orig_i, (h, series) in zip(hist_idxs, hists):
         if not series.fit_enabled:
             continue
@@ -721,6 +742,15 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
             tf1.Draw("SAME")
             drawn.append(tf1)
             fit_results[orig_i] = _format_fit_result(tf1)
+            if series.fit_show_eq:
+                nlines = 1 + tf1.GetNpar()
+                h_box = 0.028 * (nlines + 0.5)
+                y2 = 0.88 - eq_slot * (h_box + 0.01)
+                y1 = y2 - h_box
+                pave = _make_fit_eq_pave(tf1, 0.65, y1, 0.95, y2, series.color_index)
+                pave.Draw()
+                drawn.append(pave)
+                eq_slot += 1
         except Exception as exc:
             warnings.append(f"'{series.name}' fit failed: {exc}")
 
@@ -732,7 +762,8 @@ def _draw_th1f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
     _add_latex_overlay(drawn, config)
     canvas.Modified()
     canvas.Update()
-    return drawn, warnings, fit_results
+    axis_xrange = (h0.GetXaxis().GetXmin(), h0.GetXaxis().GetXmax())
+    return drawn, warnings, fit_results, axis_xrange
 
 
 def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list, List[str], dict]:
@@ -818,6 +849,7 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
 
     drawn.append(mg)
 
+    eq_slot = 0
     for orig_i, (g, series) in zip(graph_idxs, graphs):
         if not series.fit_enabled:
             continue
@@ -833,6 +865,15 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
             tf1.Draw("SAME")
             drawn.append(tf1)
             fit_results[orig_i] = _format_fit_result(tf1)
+            if series.fit_show_eq:
+                nlines = 1 + tf1.GetNpar()
+                h_box = 0.028 * (nlines + 0.5)
+                y2 = 0.88 - eq_slot * (h_box + 0.01)
+                y1 = y2 - h_box
+                pave = _make_fit_eq_pave(tf1, 0.65, y1, 0.95, y2, series.color_index)
+                pave.Draw()
+                drawn.append(pave)
+                eq_slot += 1
         except Exception as exc:
             warnings.append(f"'{series.name}' fit failed: {exc}")
 
@@ -844,7 +885,8 @@ def _draw_tgraph(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[li
     _add_latex_overlay(drawn, config)
     canvas.Modified()
     canvas.Update()
-    return drawn, warnings, fit_results
+    axis_xrange = (mg.GetXaxis().GetXmin(), mg.GetXaxis().GetXmax())
+    return drawn, warnings, fit_results, axis_xrange
 
 
 def _draw_th2f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list, List[str], dict]:
@@ -894,19 +936,19 @@ def _draw_th2f(canvas: ROOT.TCanvas, config: PlotConfig, uid: str) -> Tuple[list
     _add_latex_overlay(drawn, config)
     canvas.Modified()
     canvas.Update()
-    return drawn, [], {}
+    return drawn, [], {}, (0.0, 1.0)
 
 
-def _render_to_canvas(config: PlotConfig, uid: str) -> Tuple[ROOT.TCanvas, list, List[str], dict]:
+def _render_to_canvas(config: PlotConfig, uid: str) -> Tuple[ROOT.TCanvas, list, List[str], dict, tuple]:
     canvas = ROOT.TCanvas(f"rp_canvas_{uid}", "", CANVAS_WIDTH, CANVAS_HEIGHT)
     canvas.SetLeftMargin(config.pad_left)
     canvas.SetBottomMargin(config.pad_bottom)
     if config.plot_type.startswith("TH1F"):
-        drawn, warnings, fit_results = _draw_th1f(canvas, config, uid)
+        drawn, warnings, fit_results, axis_xrange = _draw_th1f(canvas, config, uid)
     elif config.plot_type.startswith("TGraph"):
-        drawn, warnings, fit_results = _draw_tgraph(canvas, config, uid)
+        drawn, warnings, fit_results, axis_xrange = _draw_tgraph(canvas, config, uid)
     elif config.plot_type.startswith("TH2F"):
-        drawn, warnings, fit_results = _draw_th2f(canvas, config, uid)
+        drawn, warnings, fit_results, axis_xrange = _draw_th2f(canvas, config, uid)
     else:
         raise PlotError(f"Unknown plot type: {config.plot_type}")
 
@@ -923,23 +965,23 @@ def _render_to_canvas(config: PlotConfig, uid: str) -> Tuple[ROOT.TCanvas, list,
 
     canvas.Modified()
     canvas.Update()
-    return canvas, drawn, warnings, fit_results
+    return canvas, drawn, warnings, fit_results, axis_xrange
 
 
-def render_plot(config: PlotConfig) -> Tuple[str, List[str], dict]:
-    """Render config to a temp PNG. Returns (path, warnings, fit_results)."""
+def render_plot(config: PlotConfig) -> Tuple[str, List[str], dict, tuple]:
+    """Render config to a temp PNG. Returns (path, warnings, fit_results, axis_xrange)."""
     uid = uuid.uuid4().hex[:8]
-    canvas, drawn, warnings, fit_results = _render_to_canvas(config, uid)
+    canvas, drawn, warnings, fit_results, axis_xrange = _render_to_canvas(config, uid)
     tmpf = tempfile.NamedTemporaryFile(suffix=".png", prefix="rootplot_", delete=False)
     tmpf.close()
     with _suppress_root_output():
         canvas.SaveAs(tmpf.name)
-    return tmpf.name, warnings, fit_results
+    return tmpf.name, warnings, fit_results, axis_xrange
 
 
 def export_pdf(config: PlotConfig, output_path: str) -> None:
     uid = uuid.uuid4().hex[:8]
-    canvas, drawn, _warnings, _fit = _render_to_canvas(config, uid)
+    canvas, drawn, _warnings, _fit, _xrange = _render_to_canvas(config, uid)
     with _suppress_root_output():
         canvas.SaveAs(output_path)
     if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
@@ -1250,7 +1292,7 @@ def export_macro(config: PlotConfig, output_path: str) -> None:
 def export_root(config: PlotConfig, output_path: str) -> None:
     """Save ROOT objects and the styled canvas to a .root file."""
     uid = uuid.uuid4().hex[:8]
-    canvas, drawn, _warnings, _fit = _render_to_canvas(config, uid)
+    canvas, drawn, _warnings, _fit, _xrange = _render_to_canvas(config, uid)
 
     with _suppress_root_output():
         tfile = ROOT.TFile.Open(output_path, "RECREATE")
@@ -1544,15 +1586,22 @@ def load_macro(path: str) -> Tuple[PlotConfig, List[str]]:
 # GUI: ScalableImageLabel
 # ---------------------------------------------------------------------------
 
+_FIT_PAD_RIGHT = 0.10   # ROOT default right pad margin
+
 class ScalableImageLabel(QLabel):
     """QLabel that scales its pixmap to fill available space.
 
     When a legend rect is registered via set_legend_ndc(), the user can
     click-drag the legend to a new position; legend_moved is emitted on
     mouse release with the new (x1, y2) NDC coordinates.
+
+    When fit markers are registered via set_fit_markers(), vertical range
+    lines are shown and can be dragged to change the fit x range;
+    fit_range_dragged is emitted on release with (series_idx, xmin, xmax).
     """
 
-    legend_moved = pyqtSignal(float, float)   # new (legend_x, legend_y) NDC
+    legend_moved     = pyqtSignal(float, float)        # (legend_x, legend_y) NDC
+    fit_range_dragged = pyqtSignal(int, float, float)  # (series_idx, xmin_data, xmax_data)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1571,6 +1620,15 @@ class ScalableImageLabel(QLabel):
         self._drag_offset_ndc: Optional[tuple] = None   # cursor offset inside legend
         self._drag_current_ndc: Optional[tuple] = None  # live (x1, y2) during drag
 
+        # Fit range marker state
+        # Each marker: (series_idx, xmin_data, xmax_data, root_color_index)
+        self._fit_markers: list = []
+        self._axis_xmin: float = 0.0
+        self._axis_xmax: float = 1.0
+        self._plot_pad_left: float = 0.13
+        # Active drag: {'series_idx': int, 'side': 'min'|'max', 'ndc_x': float}
+        self._fm_drag: Optional[dict] = None
+
     def _show_placeholder(self) -> None:
         self.setText("No plot yet.\nConfigure settings and click Update Plot.")
         self.setStyleSheet(
@@ -1585,6 +1643,8 @@ class ScalableImageLabel(QLabel):
     def clear_plot(self) -> None:
         self._source_pixmap = None
         self._legend_ndc = None
+        self._fit_markers = []
+        self._fm_drag = None
         self.setPixmap(QPixmap())
         self._show_placeholder()
 
@@ -1594,6 +1654,50 @@ class ScalableImageLabel(QLabel):
             self._legend_ndc = None
         else:
             self._legend_ndc = QRectF(x1, y1, x2 - x1, y2 - y1)
+
+    def set_fit_markers(self, markers: list, xmin: float, xmax: float, pad_left: float) -> None:
+        """Register fit range markers. markers = [(series_idx, xmin_data, xmax_data, color), ...]"""
+        self._fit_markers = list(markers)
+        self._axis_xmin = xmin
+        self._axis_xmax = xmax if xmax != xmin else xmin + 1.0
+        self._plot_pad_left = pad_left
+        self._fm_drag = None
+        self.update()
+
+    # --- fit range coordinate helpers ---------------------------------------
+
+    def _data_to_ndc_x(self, x: float) -> float:
+        """Convert data-x to canvas NDC-x."""
+        span = self._axis_xmax - self._axis_xmin
+        if span == 0:
+            return self._plot_pad_left
+        frac = (x - self._axis_xmin) / span
+        return self._plot_pad_left + frac * (1.0 - self._plot_pad_left - _FIT_PAD_RIGHT)
+
+    def _ndc_to_data_x(self, ndc_x: float) -> float:
+        """Convert canvas NDC-x to data-x."""
+        plot_width = 1.0 - self._plot_pad_left - _FIT_PAD_RIGHT
+        if plot_width <= 0:
+            return self._axis_xmin
+        frac = (ndc_x - self._plot_pad_left) / plot_width
+        return self._axis_xmin + frac * (self._axis_xmax - self._axis_xmin)
+
+    def _near_fit_line(self, pt: QPointF):
+        """Return (series_idx, 'min'|'max') if pt is within 7px of a fit marker line, else None."""
+        ir = self._image_rect()
+        if ir is None:
+            return None
+        ox, oy, pw, ph = ir
+        for series_idx, xmin_d, xmax_d, _color in self._fit_markers:
+            for side, x_data in (('min', xmin_d), ('max', xmax_d)):
+                # only show markers when range is set (xmin != xmax)
+                if xmin_d == xmax_d == 0.0:
+                    continue
+                ndc_x = self._data_to_ndc_x(x_data)
+                widget_x = ox + ndc_x * pw
+                if abs(pt.x() - widget_x) <= 7:
+                    return (series_idx, side)
+        return None
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -1655,22 +1759,38 @@ class ScalableImageLabel(QLabel):
     # --- mouse events -------------------------------------------------------
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self._over_legend(event.pos()):
-            nx, ny = self._widget_to_ndc(QPointF(event.pos()))
-            self._drag_active = True
-            self._drag_start_widget = QPointF(event.pos())
-            r = self._legend_ndc
-            # offset from cursor to legend top-left in NDC
-            self._drag_offset_ndc = (nx - r.x(), ny - (r.y() + r.height()))
-            self._drag_ndc_anchor = (r.x(), r.y() + r.height())
-            self._drag_current_ndc = self._drag_ndc_anchor
-            event.accept()
-        else:
-            super().mousePressEvent(event)
+        if event.button() == Qt.LeftButton:
+            pt = QPointF(event.pos())
+            hit = self._near_fit_line(pt)
+            if hit is not None:
+                series_idx, side = hit
+                ndc_x, _ = self._widget_to_ndc(pt)
+                self._fm_drag = {'series_idx': series_idx, 'side': side, 'ndc_x': ndc_x or 0.0}
+                self.setCursor(Qt.SizeHorCursor)
+                event.accept()
+                return
+            if self._over_legend(pt):
+                nx, ny = self._widget_to_ndc(pt)
+                self._drag_active = True
+                self._drag_start_widget = pt
+                r = self._legend_ndc
+                # offset from cursor to legend top-left in NDC
+                self._drag_offset_ndc = (nx - r.x(), ny - (r.y() + r.height()))
+                self._drag_ndc_anchor = (r.x(), r.y() + r.height())
+                self._drag_current_ndc = self._drag_ndc_anchor
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
         pt = QPointF(event.pos())
-        if self._drag_active:
+        if self._fm_drag is not None:
+            ndc_x, _ = self._widget_to_ndc(pt)
+            if ndc_x is not None:
+                self._fm_drag['ndc_x'] = ndc_x
+                self.update()
+            event.accept()
+        elif self._drag_active:
             nx, ny = self._widget_to_ndc(pt)
             if nx is not None:
                 off_x, off_y = self._drag_offset_ndc
@@ -1680,14 +1800,38 @@ class ScalableImageLabel(QLabel):
                 self.update()
             event.accept()
         else:
-            if self._over_legend(pt):
+            hit = self._near_fit_line(pt)
+            if hit is not None:
+                self.setCursor(Qt.SizeHorCursor)
+            elif self._over_legend(pt):
                 self.setCursor(Qt.SizeAllCursor)
             else:
                 self.setCursor(Qt.ArrowCursor)
             super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
-        if self._drag_active and event.button() == Qt.LeftButton:
+        if self._fm_drag is not None and event.button() == Qt.LeftButton:
+            drag = self._fm_drag
+            self._fm_drag = None
+            ndc_x = drag['ndc_x']
+            data_x = self._ndc_to_data_x(ndc_x)
+            series_idx = drag['series_idx']
+            side = drag['side']
+            # Find current xmin/xmax for this series
+            for m_idx, xmin_d, xmax_d, _c in self._fit_markers:
+                if m_idx == series_idx:
+                    if side == 'min':
+                        new_xmin = min(data_x, xmax_d - 1e-9) if xmax_d != 0 else data_x
+                        new_xmax = xmax_d
+                    else:
+                        new_xmin = xmin_d
+                        new_xmax = max(data_x, xmin_d + 1e-9) if xmin_d != 0 else data_x
+                    self.fit_range_dragged.emit(series_idx, new_xmin, new_xmax)
+                    break
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+            event.accept()
+        elif self._drag_active and event.button() == Qt.LeftButton:
             if self._drag_current_ndc:
                 self.legend_moved.emit(*self._drag_current_ndc)
             self._drag_active = False
@@ -1702,22 +1846,72 @@ class ScalableImageLabel(QLabel):
 
     # --- paint overlay during drag ------------------------------------------
 
+    def _root_color_to_qcolor(self, color_index: int) -> QColor:
+        """Convert ROOT color index to QColor."""
+        tc = ROOT.gROOT.GetColor(int(color_index))
+        if not tc:
+            return QColor(200, 200, 200)
+        return QColor(
+            int(tc.GetRed() * 255),
+            int(tc.GetGreen() * 255),
+            int(tc.GetBlue() * 255),
+        )
+
     def paintEvent(self, event) -> None:
         super().paintEvent(event)
-        if not self._drag_active or self._drag_current_ndc is None or self._legend_ndc is None:
+        ir = self._image_rect()
+        if ir is None:
             return
-        new_x, new_y = self._drag_current_ndc
-        r = self._legend_ndc
-        drag_rect_ndc = QRectF(new_x, new_y - r.height(), r.width(), r.height())
-        w_rect = self._ndc_rect_to_widget(drag_rect_ndc)
+        ox, oy, pw, ph = ir
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, False)
-        painter.fillRect(w_rect, QColor(255, 255, 255, 40))
-        pen = QPen(QColor(255, 255, 255, 200))
-        pen.setWidth(1)
-        pen.setStyle(Qt.DashLine)
-        painter.setPen(pen)
-        painter.drawRect(w_rect)
+
+        # Draw fit range markers (vertical lines)
+        for series_idx, xmin_d, xmax_d, color in self._fit_markers:
+            if xmin_d == xmax_d == 0.0:
+                continue   # no range set — nothing to show
+            qcol = self._root_color_to_qcolor(color)
+            # If this series is being dragged, adjust the dragged side
+            drag_side = None
+            drag_ndc_x = None
+            if self._fm_drag and self._fm_drag['series_idx'] == series_idx:
+                drag_side = self._fm_drag['side']
+                drag_ndc_x = self._fm_drag['ndc_x']
+
+            for side, x_data in (('min', xmin_d), ('max', xmax_d)):
+                ndc_x = drag_ndc_x if (drag_side == side) else self._data_to_ndc_x(x_data)
+                widget_x = int(ox + ndc_x * pw)
+                pen = QPen(qcol)
+                pen.setWidth(2)
+                pen.setStyle(Qt.DashLine)
+                if drag_side == side:
+                    pen.setWidth(2)
+                    pen.setStyle(Qt.SolidLine)
+                painter.setPen(pen)
+                painter.drawLine(widget_x, int(oy), widget_x, int(oy + ph))
+
+            # Shaded region between xmin and xmax
+            ndc_min = drag_ndc_x if drag_side == 'min' else self._data_to_ndc_x(xmin_d)
+            ndc_max = drag_ndc_x if drag_side == 'max' else self._data_to_ndc_x(xmax_d)
+            wx_min = int(ox + ndc_min * pw)
+            wx_max = int(ox + ndc_max * pw)
+            if wx_max > wx_min:
+                fill = QColor(qcol.red(), qcol.green(), qcol.blue(), 25)
+                painter.fillRect(wx_min, int(oy), wx_max - wx_min, int(ph), fill)
+
+        # Legend drag ghost
+        if self._drag_active and self._drag_current_ndc is not None and self._legend_ndc is not None:
+            new_x, new_y = self._drag_current_ndc
+            r = self._legend_ndc
+            drag_rect_ndc = QRectF(new_x, new_y - r.height(), r.width(), r.height())
+            w_rect = self._ndc_rect_to_widget(drag_rect_ndc)
+            painter.fillRect(w_rect, QColor(255, 255, 255, 40))
+            pen = QPen(QColor(255, 255, 255, 200))
+            pen.setWidth(1)
+            pen.setStyle(Qt.DashLine)
+            painter.setPen(pen)
+            painter.drawRect(w_rect)
+
         painter.end()
 
 
@@ -1823,6 +2017,9 @@ class SeriesWidget(QWidget):
         self.fit_formula_edit.textChanged.connect(self.changed)
         self.fit_formula_edit.setVisible(False)
         fit_row_a.addWidget(self.fit_formula_edit, 1)
+        self.fit_show_eq_cb = QCheckBox("Show on plot")
+        self.fit_show_eq_cb.toggled.connect(self.changed)
+        fit_row_a.addWidget(self.fit_show_eq_cb)
         fit_row_a.addStretch()
         layout.addLayout(fit_row_a)
 
@@ -2004,6 +2201,7 @@ class SeriesWidget(QWidget):
         self.fit_xmin_spin.setVisible(show)
         self._fit_range_to_lbl.setVisible(show)
         self.fit_xmax_spin.setVisible(show)
+        self.fit_show_eq_cb.setVisible(show)
 
     def set_fit_result(self, text: str) -> None:
         self.fit_result_lbl.setText(text)
@@ -2132,6 +2330,7 @@ class SeriesWidget(QWidget):
             fit_function=fit_func_text,
             fit_x_min=self.fit_xmin_spin.value(),
             fit_x_max=self.fit_xmax_spin.value(),
+            fit_show_eq=self.fit_show_eq_cb.isChecked(),
             root_path=self._root_full_path,
             root_object=root_object,
             root_x_branch=root_x_branch,
@@ -2468,6 +2667,7 @@ class PlotSettingsPanel(QScrollArea):
             sw.fit_formula_edit.setText(func)
         sw.fit_xmin_spin.setValue(series.fit_x_min)
         sw.fit_xmax_spin.setValue(series.fit_x_max)
+        sw.fit_show_eq_cb.setChecked(series.fit_show_eq)
         sw.fit_result_lbl.hide()
         if series.use_root and series.root_path:
             keys = _browse_root_file(series.root_path)
@@ -2729,6 +2929,7 @@ class PlotTab(QWidget):
 
         self.preview = ScalableImageLabel()
         self.preview.legend_moved.connect(self._on_legend_moved)
+        self.preview.fit_range_dragged.connect(self._on_fit_range_dragged)
         splitter.addWidget(self.preview)
 
         splitter.setSizes([370, 900])
@@ -2785,7 +2986,7 @@ class PlotTab(QWidget):
 
         self._delete_temp_png()
         try:
-            png_path, warnings, fit_results = render_plot(config)
+            png_path, warnings, fit_results, axis_xrange = render_plot(config)
             self._temp_png = png_path
             pm = QPixmap(png_path)
             if pm.isNull():
@@ -2797,6 +2998,13 @@ class PlotTab(QWidget):
                 self.preview.set_legend_ndc(lx, max(0.0, ly - n * 0.07), min(1.0, lx + 0.27), ly)
             else:
                 self.preview.set_legend_ndc(0, 0, 0, 0)
+            # Update fit range markers on canvas preview
+            fit_markers = [
+                (i, s.fit_x_min, s.fit_x_max, s.color_index)
+                for i, s in enumerate(config.series)
+                if s.fit_enabled and not config.plot_type.startswith("TH2F")
+            ]
+            self.preview.set_fit_markers(fit_markers, axis_xrange[0], axis_xrange[1], config.pad_left)
             for fit_i, fit_text in fit_results.items():
                 sws = self.settings._series_widgets
                 if fit_i < len(sws):
@@ -2830,6 +3038,19 @@ class PlotTab(QWidget):
         config.legend_y = max(0.07, min(1.0, ly))
         self.settings.apply_config(config)
         self._do_render()
+
+    def _on_fit_range_dragged(self, series_idx: int, xmin: float, xmax: float) -> None:
+        sws = self.settings._series_widgets
+        if series_idx >= len(sws):
+            return
+        sw = sws[series_idx]
+        sw.fit_xmin_spin.blockSignals(True)
+        sw.fit_xmax_spin.blockSignals(True)
+        sw.fit_xmin_spin.setValue(xmin)
+        sw.fit_xmax_spin.setValue(xmax)
+        sw.fit_xmin_spin.blockSignals(False)
+        sw.fit_xmax_spin.blockSignals(False)
+        self._debounce.start()
 
     def _default_path(self, ext: str) -> str:
         """Build a default save/load path from the remembered directory and stem."""
